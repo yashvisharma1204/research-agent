@@ -161,6 +161,7 @@ label {
   transition: all 0.15s;
 }
 .btn-ghost:hover { border-color: var(--border-hover); color: var(--text-1); }
+.btn-ghost.admin { background: #dcfce7; color: #15803d; border-color: #bbf7d0; }
 
 /* ── TABS ── */
 .tabs {
@@ -691,15 +692,6 @@ label {
 }
 .modal-btn-secondary:hover { color: var(--text-1); border-color: var(--border-hover); }
 
-/* ── NODE LABELS ── */
-.node-label {
-  font-family: 'Inter', sans-serif;
-  font-weight: 600;
-  font-size: 9.5px;
-  fill: #27272a;
-  pointer-events: none;
-  text-shadow: 0 1px 3px rgba(255,255,255,0.9);
-}
 /* ── INGEST OVERLAY ── */
 .ingest-overlay {
   position: fixed; inset: 0; z-index: 1100;
@@ -741,6 +733,16 @@ label {
   animation: dotIn 0.18s ease-out;
 }
 @keyframes dotIn { from { transform: scale(0); } to { transform: scale(1); } }
+
+/* ── NODE LABELS ── */
+.node-label {
+  font-family: 'Inter', sans-serif;
+  font-weight: 600;
+  font-size: 9.5px;
+  fill: #27272a;
+  pointer-events: none;
+  text-shadow: 0 1px 3px rgba(255,255,255,0.9);
+}
 </style>
 </head>
 <body>
@@ -754,7 +756,10 @@ label {
     <div class="card">
       <div class="card-header">
         <span class="card-title">Research Workbench</span>
-        <span class="status-badge" id="statusBadge">Checking…</span>
+        <span style="display:flex;gap:6px;align-items:center;">
+          <button class="btn-ghost" id="roleBtn" onclick="onRoleBtn()">Guest · Sign in</button>
+          <span class="status-badge" id="statusBadge">Checking…</span>
+        </span>
       </div>
       <div class="api-bar">
         <input type="text" class="mono" id="apiUrl" value="https://research-agent-s7ye.onrender.com">
@@ -947,23 +952,24 @@ label {
 
 </div>
 
-<!-- Auth Modal -->
+<!-- Sign-in Modal (one-time login: admin password or guest) -->
 <div id="authModal" class="modal-overlay hidden">
   <div class="modal-box">
-    <h3>Authorization Required</h3>
-    <p class="modal-subtext">Enter credentials to ingest data into the knowledge graph.</p>
+    <h3>Sign in</h3>
+    <p class="modal-subtext" id="authSubtext">Admin password unlocks ingestion. Guests can browse the graph and chat.</p>
     <div class="modal-input-group">
       <label for="authPassword">Password</label>
-      <input type="password" id="authPassword" placeholder="Enter password" onkeydown="if(event.key==='Enter')submitIngestionWithAuth()">
+      <input type="password" id="authPassword" placeholder="Enter password" onkeydown="if(event.key==='Enter')login()">
     </div>
-    <div id="authError" class="modal-error hidden">Incorrect password. Access denied.</div>
+    <div id="authError" class="modal-error hidden">Incorrect password.</div>
     <div class="modal-actions">
-      <button class="modal-btn-secondary" onclick="closeAuthModal()">Cancel</button>
-      <button class="modal-btn-primary" id="authConfirmButton" onclick="submitIngestionWithAuth()">Confirm & Ingest</button>
+      <button class="modal-btn-secondary" onclick="continueAsGuest()">Continue as guest</button>
+      <button class="modal-btn-primary" id="authConfirmButton" onclick="login()">Sign in</button>
     </div>
   </div>
 </div>
-  <!-- Ingest Overlay -->
+
+<!-- Ingest Overlay -->
 <div id="ingestOverlay" class="ingest-overlay hidden">
   <div class="ingest-box">
     <div id="ingestRunning">
@@ -1123,76 +1129,78 @@ async function loadIngestionHistory() {
   } catch { list.innerHTML = '<li class="error-text">Failed to load history.</li>'; }
 }
 
-// ── AUTH ──
-let pendingIngestion = {}, authSubmitting = false;
+// ── ROLE / AUTH (one-time login) ──
+// The admin password is verified once via POST /auth/login. A correct password
+// sets isAdmin = true and keeps the Basic header for /ingest/* and /query;
+// otherwise the user is a guest. This flag only drives the UI — the server
+// still checks the password on every ingest request.
+let isAdmin = false, authHeader = null;
 
-function promptAuth(endpoint, payload, cb) {
-  pendingIngestion = { endpoint, payload, callback: cb };
+function updateRoleUI() {
+  const btn = document.getElementById('roleBtn');
+  btn.textContent = isAdmin ? 'Admin · Log out' : 'Guest · Sign in';
+  btn.classList.toggle('admin', isAdmin);
+}
+
+function setRole(admin, pw) {
+  isAdmin = admin;
+  authHeader = admin ? 'Basic ' + btoa('User:' + pw) : null;
+  try {
+    if (admin) sessionStorage.setItem('wb_auth', authHeader); else sessionStorage.removeItem('wb_auth');
+    sessionStorage.setItem('wb_role', admin ? 'admin' : 'guest');
+  } catch {}
+  updateRoleUI();
+}
+
+function restoreRole() {
+  let saved = null, role = null;
+  try { saved = sessionStorage.getItem('wb_auth'); role = sessionStorage.getItem('wb_role'); } catch {}
+  if (saved) { isAdmin = true; authHeader = saved; }
+  updateRoleUI();
+  if (!role) openLogin();   // first visit this session: ask once
+}
+
+function openLogin(msg) {
   document.getElementById('authPassword').value = '';
   document.getElementById('authError').classList.add('hidden');
-  document.getElementById('authConfirmButton').disabled = false;
-  document.getElementById('authConfirmButton').textContent = 'Confirm & Ingest';
+  document.getElementById('authSubtext').textContent =
+    msg || 'Admin password unlocks ingestion. Guests can browse the graph and chat.';
   document.getElementById('authModal').classList.remove('hidden');
   setTimeout(() => document.getElementById('authPassword').focus(), 100);
 }
 
-function closeAuthModal() {
-  document.getElementById('authModal').classList.add('hidden');
-  pendingIngestion = {}; authSubmitting = false;
-}
+function closeAuthModal() { document.getElementById('authModal').classList.add('hidden'); }
 
-async function submitIngestionWithAuth() {
-  if (authSubmitting) return;
+async function login() {
   const pw = document.getElementById('authPassword').value.trim();
   const errEl = document.getElementById('authError');
   const btn = document.getElementById('authConfirmButton');
   if (!pw) { errEl.textContent = 'Please enter the password.'; errEl.classList.remove('hidden'); return; }
-
-  authSubmitting = true; btn.disabled = true; btn.textContent = 'Checking…';
-  const { endpoint, payload, callback } = pendingIngestion;
-
-  const req = fetch(BASE() + endpoint, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'Authorization': 'Basic ' + btoa('User:' + pw) },
-    body: JSON.stringify(payload)
-  }).then(async res => {
-    if (res.status === 401) return { unauthorized: true };
+  btn.disabled = true; btn.textContent = 'Checking…';
+  try {
+    const res = await fetch(BASE() + '/auth/login', {
+      method: 'POST',
+      headers: { 'Authorization': 'Basic ' + btoa('User:' + pw) }
+    });
+    if (res.status === 401) { errEl.textContent = 'Incorrect password.'; errEl.classList.remove('hidden'); return; }
     if (!res.ok) throw new Error(`Status ${res.status}`);
-    const text = await res.text();
-    let data; try { data = JSON.parse(text); } catch { data = { message: text }; }
-    return { data };
-  }).catch(error => ({ error }));
-
-  const PENDING = Symbol('pending');
-  let result = await Promise.race([req, new Promise(r => setTimeout(() => r(PENDING), 1500))]);
-
-  // No 401 within 1.5s → password accepted, ingestion is running
-  if (result === PENDING) {
+    setRole(true, pw);
     closeAuthModal();
-    showIngestOverlay();
-    result = await req;
-  }
+  } catch (e) {
+    errEl.textContent = e.message || 'Could not reach server.'; errEl.classList.remove('hidden');
+  } finally { btn.disabled = false; btn.textContent = 'Sign in'; }
+}
 
-  if (result.unauthorized || result.error) {
-    const msg = result.unauthorized ? 'Incorrect password.' : (result.error.message || 'An error occurred.');
-    hideIngestOverlay();
-    promptAuth(endpoint, payload, callback);          // reopen modal with error
-    const e2 = document.getElementById('authError');
-    e2.textContent = msg; e2.classList.remove('hidden');
-    authSubmitting = false;
-    return;
-  }
+function continueAsGuest() { setRole(false); closeAuthModal(); }
 
-  // Success
-  closeAuthModal();
-  if (document.getElementById('ingestOverlay').classList.contains('hidden')) showIngestOverlay();
-  callback?.(result.data);
-  finishIngestOverlay();
+function onRoleBtn() {
+  if (isAdmin) setRole(false); else openLogin();
 }
 
 // ── INGEST OVERLAY + MINI GAME ──
 let gameTimer = null, gameScore = 0;
-let gameBest = parseInt(localStorage.getItem('gameBest') || '0', 10);
+let gameBest = 0;
+try { gameBest = parseInt(localStorage.getItem('gameBest') || '0', 10) || 0; } catch {}
 
 function showIngestOverlay() {
   document.getElementById('ingestRunning').style.display = 'block';
@@ -1237,7 +1245,7 @@ function startGame() {
       document.getElementById('gameScore').textContent = gameScore;
       if (gameScore > gameBest) {
         gameBest = gameScore;
-        localStorage.setItem('gameBest', gameBest);
+        try { localStorage.setItem('gameBest', gameBest); } catch {}
         document.getElementById('gameBest').textContent = gameBest;
       }
       dot.remove();
@@ -1248,10 +1256,31 @@ function startGame() {
 }
 function stopGame() { clearInterval(gameTimer); gameTimer = null; }
 
-// ── INGEST ──
+// ── INGEST (admin only) ──
+async function runIngestion(endpoint, payload, onDone) {
+  if (!isAdmin) { openLogin('Admin login required to ingest.'); return; }
+  showIngestOverlay();   // password already verified at login → show immediately
+  try {
+    const res = await fetch(BASE() + endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': authHeader },
+      body: JSON.stringify(payload)
+    });
+    if (res.status === 401) {   // password changed / session stale
+      setRole(false); hideIngestOverlay(); openLogin('Session expired. Sign in again.'); return;
+    }
+    if (!res.ok) throw new Error(`Status ${res.status}`);
+    onDone?.();
+    finishIngestOverlay();
+  } catch (e) {
+    hideIngestOverlay();
+    alert('Ingestion failed: ' + (e.message || 'unknown error'));
+  }
+}
+
 function ingestArxiv() {
   const q = document.getElementById('arxivQuery').value.trim(); if (!q) return;
-  promptAuth('/ingest/arxiv', { arxiv_query: q, max_results: parseInt(document.getElementById('arxivMax').value)||5 }, () => {
+  runIngestion('/ingest/arxiv', { arxiv_query: q, max_results: parseInt(document.getElementById('arxivMax').value)||5 }, () => {
     document.getElementById('arxivQuery').value = '';
     refreshStats(); loadGraph(); loadIngestionHistory();
   });
@@ -1259,7 +1288,7 @@ function ingestArxiv() {
 
 function ingestText() {
   const text = document.getElementById('textContent').value.trim(); if (!text) return;
-  promptAuth('/ingest/text', { title: document.getElementById('textTitle').value.trim()||'Untitled', text, doc_id:'' }, () => {
+  runIngestion('/ingest/text', { title: document.getElementById('textTitle').value.trim()||'Untitled', text, doc_id:'' }, () => {
     document.getElementById('textTitle').value = '';
     document.getElementById('textContent').value = '';
     refreshStats(); loadGraph(); loadIngestionHistory();
@@ -1273,7 +1302,11 @@ async function sendQuery() {
   chatArea.innerHTML += `<div class="message user"><div class="msg-bubble">${esc(q)}</div></div>`;
   input.value = ''; chatArea.scrollTop = chatArea.scrollHeight; btn.disabled = true;
   try {
-    const d = await (await fetch(BASE()+'/query',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({question:q,include_context:true})})).json();
+    const d = await (await fetch(BASE()+'/query',{
+      method:'POST',
+      headers:{ 'Content-Type':'application/json', ...(authHeader ? { 'Authorization': authHeader } : {}) },
+      body:JSON.stringify({question:q,include_context:true})
+    })).json();
     const route = (d.routing_strategy||d.route||'HYBRID').toLowerCase();
     const cls = route.includes('cypher')?'route-cypher':route.includes('vector')?'route-vector':'route-hybrid';
     chatArea.innerHTML += `<div class="message assistant"><div class="msg-bubble"><span class="route-tag ${cls}">${esc(route.toUpperCase())}</span><div>${mdLite(d.answer||d.response||'No response.')}</div></div></div>`;
@@ -1778,6 +1811,7 @@ function deleteLink(index) {
 
 document.addEventListener("DOMContentLoaded", () => {
   renderLinks();
+  restoreRole();
 });
 
 setTimeout(checkHealth, 300);
