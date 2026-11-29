@@ -1,6 +1,7 @@
 """
 api/main.py
 FastAPI application exposing:
+  POST /auth/login             — verify admin password (admin / guest role)
   POST /query                  — ask a question against the KG
   POST /ingest/arxiv           — fetch & ingest arXiv papers by query
   POST /ingest/text            — ingest raw text on demand
@@ -65,6 +66,24 @@ def verify_ingestion_password(credentials: HTTPBasicCredentials = Depends(securi
             headers={"WWW-Authenticate": "Basic"},
         )
     return credentials.username
+
+
+# ── Role detection (admin / guest) ────────────────────────────────────────────
+# auto_error=False so a missing Authorization header yields None instead of a
+# 401 — guests are allowed to call endpoints that use get_role().
+optional_security = HTTPBasic(auto_error=False)
+
+
+def _password_ok(supplied: str | None) -> bool:
+    expected = os.getenv("INGESTION_PASSWORD")
+    if not expected or not supplied:
+        return False
+    return secrets.compare_digest(supplied.encode("utf8"), expected.strip('"').encode("utf8"))
+
+
+def get_role(credentials: HTTPBasicCredentials | None = Depends(optional_security)) -> str:
+    """'admin' for a correct password, else 'guest'. Never raises."""
+    return "admin" if credentials and _password_ok(credentials.password) else "guest"
 
 # ── App state ─────────────────────────────────────────────────────────────────
 
@@ -317,6 +336,18 @@ async def health():
     return {"status": "ok"}
 
 
+@app.post("/auth/login")
+async def login(role: str = Depends(get_role)):
+    """Verify the admin password without triggering any ingestion.
+
+    200 -> {"role": "admin"}; 401 otherwise. Deliberately no WWW-Authenticate
+    header, so the browser doesn't pop its native login dialog over the modal.
+    """
+    if role != "admin":
+        raise HTTPException(status_code=401, detail="Incorrect password.")
+    return {"role": "admin"}
+
+
 @app.websocket("/ws/graph")
 async def ws_graph(websocket: WebSocket):
     """Live graph delta stream.
@@ -344,7 +375,7 @@ async def ws_graph(websocket: WebSocket):
 
 
 @app.post("/query", response_model=QueryResponse)
-async def query(req: QueryRequest):
+async def query(req: QueryRequest, role: str = Depends(get_role)):
     if not retriever or not synthesiser:
         raise HTTPException(503, "Agent not initialised")
 
@@ -363,7 +394,9 @@ async def query(req: QueryRequest):
         critique_notes=answer_obj.critique_notes,   # <--- Map it here
     )
 
-    if req.include_context:
+    # Raw retrieval context (graph triples / vector chunks) is admin-only;
+    # guests still get the full answer, just without the underlying evidence.
+    if req.include_context and role == "admin":
         response.context = {
             "graph_triples": [
                 {"s": t.subject, "p": t.predicate, "o": t.obj, "confidence": t.confidence}
