@@ -700,6 +700,47 @@ label {
   pointer-events: none;
   text-shadow: 0 1px 3px rgba(255,255,255,0.9);
 }
+/* ── INGEST OVERLAY ── */
+.ingest-overlay {
+  position: fixed; inset: 0; z-index: 1100;
+  background: rgba(250,250,250,0.55);
+  backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+  display: flex; align-items: center; justify-content: center;
+}
+.ingest-overlay.hidden { display: none !important; }
+.ingest-box {
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--radius-lg); padding: 28px;
+  width: 92%; max-width: 440px; text-align: center;
+  box-shadow: 0 20px 40px rgba(0,0,0,0.1);
+}
+.ingest-box h3 { font-size: 1.1rem; font-weight: 700; margin: 12px 0 6px; }
+.ingest-spinner {
+  width: 34px; height: 34px; margin: 0 auto;
+  border: 3px solid var(--border); border-top-color: var(--accent);
+  border-radius: 50%; animation: spin 0.8s linear infinite;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+.done-check {
+  width: 44px; height: 44px; margin: 0 auto; border-radius: 50%;
+  background: #dcfce7; color: #15803d; font-size: 22px; font-weight: 700;
+  display: flex; align-items: center; justify-content: center;
+}
+.game-hud {
+  display: flex; justify-content: space-between;
+  font-size: 11px; color: var(--text-2); margin: 14px 2px 6px;
+}
+.game-arena {
+  position: relative; height: 200px; overflow: hidden;
+  background: var(--surface-2); border: 1px solid var(--border);
+  border-radius: var(--radius-md); user-select: none;
+}
+.game-dot {
+  position: absolute; border-radius: 50%; cursor: pointer;
+  border: 2.5px solid rgba(0,0,0,0.15);
+  animation: dotIn 0.18s ease-out;
+}
+@keyframes dotIn { from { transform: scale(0); } to { transform: scale(1); } }
 </style>
 </head>
 <body>
@@ -922,6 +963,28 @@ label {
     </div>
   </div>
 </div>
+  <!-- Ingest Overlay -->
+<div id="ingestOverlay" class="ingest-overlay hidden">
+  <div class="ingest-box">
+    <div id="ingestRunning">
+      <div class="ingest-spinner"></div>
+      <h3>Ingesting papers…</h3>
+      <p class="modal-subtext" style="margin-bottom:0;">Extracting triples and building the graph. Pop the nodes while you wait.</p>
+      <div class="game-hud">
+        <span>Score: <b id="gameScore">0</b></span>
+        <span>Best: <b id="gameBest">0</b></span>
+      </div>
+      <div class="game-arena" id="gameArena"></div>
+    </div>
+
+    <div id="ingestDone" style="display:none;">
+      <div class="done-check">✓</div>
+      <h3>Ingestion complete</h3>
+      <p class="modal-subtext">Your graph has been updated.</p>
+      <button class="modal-btn-primary" onclick="goBackToDashboard()">Go back</button>
+    </div>
+  </div>
+</div>
 
 <script>
 // ── UTILS ──
@@ -1084,23 +1147,106 @@ async function submitIngestionWithAuth() {
   const errEl = document.getElementById('authError');
   const btn = document.getElementById('authConfirmButton');
   if (!pw) { errEl.textContent = 'Please enter the password.'; errEl.classList.remove('hidden'); return; }
+
   authSubmitting = true; btn.disabled = true; btn.textContent = 'Checking…';
-  try {
-    const res = await fetch(BASE() + pendingIngestion.endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Authorization': 'Basic ' + btoa('User:' + pw) },
-      body: JSON.stringify(pendingIngestion.payload)
-    });
-    if (res.status === 401) { errEl.textContent = 'Incorrect password.'; errEl.classList.remove('hidden'); return; }
+  const { endpoint, payload, callback } = pendingIngestion;
+
+  const req = fetch(BASE() + endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Authorization': 'Basic ' + btoa('User:' + pw) },
+    body: JSON.stringify(payload)
+  }).then(async res => {
+    if (res.status === 401) return { unauthorized: true };
     if (!res.ok) throw new Error(`Status ${res.status}`);
     const text = await res.text();
-    let data = null; try { data = JSON.parse(text); } catch { data = { message: text }; }
+    let data; try { data = JSON.parse(text); } catch { data = { message: text }; }
+    return { data };
+  }).catch(error => ({ error }));
+
+  const PENDING = Symbol('pending');
+  let result = await Promise.race([req, new Promise(r => setTimeout(() => r(PENDING), 1500))]);
+
+  // No 401 within 1.5s → password accepted, ingestion is running
+  if (result === PENDING) {
     closeAuthModal();
-    pendingIngestion.callback?.(data);
-  } catch(e) {
-    errEl.textContent = e.message || 'An error occurred.'; errEl.classList.remove('hidden');
-  } finally { authSubmitting = false; btn.disabled = false; btn.textContent = 'Confirm & Ingest'; }
+    showIngestOverlay();
+    result = await req;
+  }
+
+  if (result.unauthorized || result.error) {
+    const msg = result.unauthorized ? 'Incorrect password.' : (result.error.message || 'An error occurred.');
+    hideIngestOverlay();
+    promptAuth(endpoint, payload, callback);          // reopen modal with error
+    const e2 = document.getElementById('authError');
+    e2.textContent = msg; e2.classList.remove('hidden');
+    authSubmitting = false;
+    return;
+  }
+
+  // Success
+  closeAuthModal();
+  if (document.getElementById('ingestOverlay').classList.contains('hidden')) showIngestOverlay();
+  callback?.(result.data);
+  finishIngestOverlay();
 }
+
+// ── INGEST OVERLAY + MINI GAME ──
+let gameTimer = null, gameScore = 0;
+let gameBest = parseInt(localStorage.getItem('gameBest') || '0', 10);
+
+function showIngestOverlay() {
+  document.getElementById('ingestRunning').style.display = 'block';
+  document.getElementById('ingestDone').style.display = 'none';
+  document.getElementById('ingestOverlay').classList.remove('hidden');
+  startGame();
+}
+function hideIngestOverlay() {
+  stopGame();
+  document.getElementById('ingestOverlay').classList.add('hidden');
+}
+function finishIngestOverlay() {
+  stopGame();
+  document.getElementById('ingestRunning').style.display = 'none';
+  document.getElementById('ingestDone').style.display = 'block';
+}
+function goBackToDashboard() {
+  hideIngestOverlay();
+  switchTab('stats', document.querySelector('.tab-btn'));   // Overview tab
+  refreshStats(); loadGraph(); loadIngestionHistory();
+}
+
+function startGame() {
+  stopGame();
+  gameScore = 0;
+  document.getElementById('gameScore').textContent = 0;
+  document.getElementById('gameBest').textContent = gameBest;
+  const arena = document.getElementById('gameArena');
+  arena.innerHTML = '';
+  const colors = Object.values(COLOR_PALETTE).map(c => c.bg);
+
+  gameTimer = setInterval(() => {
+    const size = 22 + Math.random() * 18;
+    const dot = document.createElement('div');
+    dot.className = 'game-dot';
+    dot.style.width = dot.style.height = size + 'px';
+    dot.style.left = Math.random() * (arena.clientWidth  - size) + 'px';
+    dot.style.top  = Math.random() * (arena.clientHeight - size) + 'px';
+    dot.style.background = colors[Math.floor(Math.random() * colors.length)];
+    dot.onclick = () => {
+      gameScore++;
+      document.getElementById('gameScore').textContent = gameScore;
+      if (gameScore > gameBest) {
+        gameBest = gameScore;
+        localStorage.setItem('gameBest', gameBest);
+        document.getElementById('gameBest').textContent = gameBest;
+      }
+      dot.remove();
+    };
+    arena.appendChild(dot);
+    setTimeout(() => dot.remove(), 1300);
+  }, 600);
+}
+function stopGame() { clearInterval(gameTimer); gameTimer = null; }
 
 // ── INGEST ──
 function ingestArxiv() {
