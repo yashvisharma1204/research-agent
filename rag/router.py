@@ -15,7 +15,7 @@ import logging
 from google.genai import types
 
 from config import cfg
-from utils.gemini import get_client
+from utils.gemini import get_client, generate_content as _gen
 
 logger = logging.getLogger(__name__)
 
@@ -46,7 +46,7 @@ class QueryRouter:
     def route(self, query: str) -> RouteType:
         """Return the route type for *query*."""
         try:
-            response = self._client.models.generate_content(
+            response = _gen(self._client, what="router", retries=1,
                 model=cfg.LLM_MODEL,
                 contents=query[:500],
                 config=types.GenerateContentConfig(

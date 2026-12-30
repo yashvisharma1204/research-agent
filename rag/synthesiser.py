@@ -12,7 +12,7 @@ from google.genai import errors as genai_errors
 
 from config import cfg
 from rag.retriever import RetrievalContext
-from utils.gemini import get_client
+from utils.gemini import get_client, generate_content as _gen
 
 logger = logging.getLogger(__name__)
 
@@ -105,7 +105,7 @@ class Synthesiser:
             Question: {question}"""
 
             # 1. Initial Generation Pass
-            response = self._client.models.generate_content(
+            response = _gen(self._client, what="answer",
                 model=cfg.LLM_MODEL,
                 contents=prompt,
                 config=types.GenerateContentConfig(
@@ -132,7 +132,7 @@ class Synthesiser:
             critique_notes = "None"
 
             try:
-                audit_res = self._client.models.generate_content(
+                audit_res = _gen(self._client, what="audit", retries=1,
                     model=cfg.LLM_MODEL,
                     contents=audit_prompt,
                     config=types.GenerateContentConfig(

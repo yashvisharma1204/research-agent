@@ -503,6 +503,18 @@ class KGMerger:
             # fully queryable via p.authors. See cfg.EXTRACT_AUTHORS.
             "authors": authors,
         }
+        # Don't let a sparser source wipe good metadata. The arXiv fallback has
+        # no citation count, venue or year; writing 0/"" would overwrite values
+        # an earlier Semantic Scholar ingest stored.
+        if not props["year"] and pub_date[:4].isdigit():
+            props["year"] = pub_date[:4]
+        for key in ("citations", "venue", "year", "url", "source", "text"):
+            if not props[key]:
+                del props[key]
+        if pub_date == "Unknown":
+            del props["published_date"]
+        if not authors:
+            del props["authors"]
         arxiv_id = extract_arxiv_id(doc.get("id", "")) or extract_arxiv_id(doc.get("url", ""))
         if arxiv_id:
             props["arxiv_id"] = arxiv_id

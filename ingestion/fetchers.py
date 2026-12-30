@@ -19,7 +19,41 @@ import arxiv
 import feedparser
 import httpx
 
+from config import cfg
+
 logger = logging.getLogger(__name__)
+
+
+_S2_SEARCH_URL = "https://api.semanticscholar.org/graph/v1/paper/search"
+
+
+def _s2_search(params: dict) -> dict:
+    """GET the Semantic Scholar search API, retrying 429 and 5xx with backoff.
+
+    Honours a numeric Retry-After header when present; otherwise waits
+    2s, 4s, 8s... Sends SEMANTIC_SCHOLAR_API_KEY when configured (the keyless
+    pool is shared and rate-limits often). Raises on final failure.
+    """
+    headers = {"x-api-key": cfg.SEMANTIC_SCHOLAR_API_KEY} if cfg.SEMANTIC_SCHOLAR_API_KEY else {}
+    retries = max(0, cfg.SEMANTIC_SCHOLAR_MAX_RETRIES)
+    delay = 2.0
+    with httpx.Client(timeout=15) as client:
+        for attempt in range(retries + 1):
+            r = client.get(_S2_SEARCH_URL, params=params, headers=headers)
+            transient = r.status_code == 429 or r.status_code >= 500
+            if not transient or attempt >= retries:
+                r.raise_for_status()
+                return r.json()
+            retry_after = r.headers.get("Retry-After", "")
+            wait = float(retry_after) if retry_after.isdigit() else delay
+            wait = min(wait, 30.0)
+            logger.warning(
+                "Semantic Scholar %d (attempt %d/%d), retrying in %.0fs",
+                r.status_code, attempt + 1, retries + 1, wait,
+            )
+            time.sleep(wait)
+            delay *= 2
+    return {}
 
 
 # ── Shared document schema ────────────────────────────────────────────────────
@@ -204,17 +238,13 @@ def fetch_by_title(title: str, max_results: int = 5) -> list[dict]:
     results: list[dict] = []
 
     # Semantic Scholar title search
-    url = "https://api.semanticscholar.org/graph/v1/paper/search"
     params = {
         "query": f'"{query}"',
         "limit": max_results,
         "fields": "title,abstract,authors,year,publicationDate,citationCount,externalIds,venue,references.title",
     }
     try:
-        with httpx.Client(timeout=15) as client:
-            r = client.get(url, params=params)
-            r.raise_for_status()
-            data = r.json()
+        data = _s2_search(params)
     except Exception as exc:
         logger.warning("Semantic Scholar title lookup failed: %s", exc)
         data = {}
@@ -278,17 +308,13 @@ def fetch_by_citations(topic: str, max_results: int = 10) -> list[dict]:
     No API key needed. Returns foundational papers first.
     """
     logger.info("Fetching top cited papers for '%s' via Semantic Scholar", topic)
-    url = "https://api.semanticscholar.org/graph/v1/paper/search"
     params = {
         "query": topic,
         "limit": max_results,
         "fields": "title,abstract,authors,year,publicationDate,citationCount,externalIds,venue,references.title",
     }
     try:
-        with httpx.Client(timeout=15) as client:
-            r = client.get(url, params=params)
-            r.raise_for_status()
-            data = r.json()
+        data = _s2_search(params)
     except Exception as exc:
         logger.warning("Semantic Scholar failed: %s — falling back to arXiv", exc)
         time.sleep(5)  # brief pause before fallback

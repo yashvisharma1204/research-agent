@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from config import cfg
-from utils.gemini import get_client
+from utils.gemini import get_client, generate_content as _gen
 
 logger = logging.getLogger(__name__)
 
@@ -105,6 +105,12 @@ class ScoreResult:
 
     def is_valid(self) -> bool:
         return bool(self.model.strip() and self.dataset.strip() and self.metric.strip())
+
+
+class ExtractionError(RuntimeError):
+    """The LLM extraction call failed (as opposed to succeeding with nothing to
+    extract). Raised so ingestion can report the paper as failed instead of
+    silently storing it with zero triples."""
 
 
 @dataclass
@@ -351,7 +357,7 @@ class LLMExtractor:
                 return self.llm_client.generate_content(prompt).text
             return self.llm_client.generate(prompt)
 
-        response = self._client.models.generate_content(
+        response = _gen(self._client, what="extraction",
             model=getattr(cfg, "LLM_MODEL", "gemini-2.5-flash"),
             contents=prompt,
             config=types.GenerateContentConfig(max_output_tokens=max_output_tokens),
@@ -377,6 +383,7 @@ class LLMExtractor:
         prompt = self._build_context_prompt(text, metadata)
         self.last_results: list[ScoreResult] = []
         self.last_contributions: list[Contribution] = []
+        self.last_error: Exception | None = None
 
         try:
             raw_text = self._generate(prompt, max_output_tokens=8192)
@@ -416,6 +423,7 @@ class LLMExtractor:
             return triples
         except Exception as exc:
             logger.warning("LLM extraction failed for %s: %s", source_id, exc)
+            self.last_error = exc
             return []
 
 class MultiPassLLMExtractor(LLMExtractor):
@@ -423,13 +431,19 @@ class MultiPassLLMExtractor(LLMExtractor):
         metadata = metadata or {}
         self.last_results: list[ScoreResult] = []
         self.last_contributions: list[Contribution] = []
-        
+        self.last_error: Exception | None = None
+
         # Pass 1: Broad Candidate Extraction
         pass_one_prompt = (
             f"Pass 1: Extract all candidate entities (Models, Methods, Datasets, Metrics) "
             f"and relationships from the following text as a JSON array.\n\nText:\n{text}"
         )
-        raw_extraction = self._generate(pass_one_prompt)
+        try:
+            raw_extraction = self._generate(pass_one_prompt)
+        except Exception as exc:
+            logger.warning("Multi-pass extraction (pass 1) failed for %s: %s", source_id, exc)
+            self.last_error = exc
+            return []
 
         # Pass 2: Semantic Density Verification & Pruning
         pass_two_prompt = (
@@ -477,6 +491,7 @@ class MultiPassLLMExtractor(LLMExtractor):
             return triples
         except Exception as exc:
             logger.warning("Multi-pass extraction failed for %s: %s", source_id, exc)
+            self.last_error = exc
             return []
     
 class RebelExtractor:
@@ -679,6 +694,9 @@ def extract_triples_results_contributions(
 
     extractor = get_extractor()
     raw_triples = extractor.extract(text, source_id=source_id, metadata=metadata)
+    err = getattr(extractor, "last_error", None)
+    if err is not None:
+        raise ExtractionError(f"Extraction failed for {source_id or paper_title!r}: {err}") from err
 
     high_quality_triples = []
     for t in raw_triples:

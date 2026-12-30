@@ -18,7 +18,7 @@ from config import cfg, get_predicate_weight
 from graph.merger import extract_arxiv_id
 from rag.router import route_query
 from utils.embedder import encode as _encode, chunk_text as _chunk_text
-from utils.gemini import get_client
+from utils.gemini import get_client, generate_content as _gen
 
 logger = logging.getLogger(__name__)
 
@@ -133,7 +133,7 @@ class GraphRetriever:
     def extract_entities_from_query(self, query: str) -> list[str]:
         """Uses Gemini to intelligently extract entities instead of regex."""
         try:
-            response = self._client.models.generate_content(
+            response = _gen(self._client, what="query entities", retries=1,
                 model=cfg.LLM_MODEL,
                 contents=query,
                 config=types.GenerateContentConfig(

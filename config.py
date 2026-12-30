@@ -12,6 +12,14 @@ class Config:
     # Gemini
     GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "")
     LLM_MODEL: str = "gemini-2.5-flash"                 # free-tier friendly
+    # Retries for transient Gemini errors (429 / 503 "high demand"). Backoff
+    # doubles each time: 2s, 4s, 8s, 16s with the defaults.
+    GEMINI_MAX_RETRIES: int = int(os.getenv("GEMINI_MAX_RETRIES", "4"))
+    GEMINI_RETRY_BASE_SECONDS: float = float(os.getenv("GEMINI_RETRY_BASE_SECONDS", "2"))
+
+    # Semantic Scholar. Optional API key raises the shared rate limit.
+    SEMANTIC_SCHOLAR_API_KEY: str = os.getenv("SEMANTIC_SCHOLAR_API_KEY", "")
+    SEMANTIC_SCHOLAR_MAX_RETRIES: int = int(os.getenv("SEMANTIC_SCHOLAR_MAX_RETRIES", "3"))
 
     # Neo4j
     NEO4J_URI: str = os.getenv("NEO4J_URI", "bolt://localhost:7687")

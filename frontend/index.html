@@ -1282,8 +1282,15 @@ async function runIngestion(endpoint, payload, onDone) {
       setRole(false); hideIngestOverlay(); openLogin('Session expired. Sign in again.'); return;
     }
     if (!res.ok) throw new Error(`Status ${res.status}`);
+    const body = await res.json().catch(() => ({}));
     onDone?.();
     finishIngestOverlay();
+    const failed = body.failed || [];
+    if (failed.length) {
+      const names = failed.map(f => '• ' + f.title).join('\n');
+      alert(`Stored ${body.documents_processed} document(s), but concept extraction failed for ${failed.length}:\n\n${names}\n\n`
+        + 'The AI model was probably overloaded. The abstract was saved; re-ingest these later to extract concepts.');
+    }
   } catch (e) {
     hideIngestOverlay();
     alert('Ingestion failed: ' + (e.message || 'unknown error'));

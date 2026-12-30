@@ -29,11 +29,11 @@ from api.graph_events import hub
 from config import cfg
 from graph.merger import KGMerger
 from graph.neo4j_client import get_driver
-from ingestion.extractors import extract_triples, extract_triples_and_results, extract_triples_results_contributions
+from ingestion.extractors import ExtractionError, extract_triples, extract_triples_and_results, extract_triples_results_contributions
 from ingestion.fetchers import fetch_foundational
 from rag.retriever import Retriever
 from rag.synthesiser import Synthesiser
-from utils.gemini import get_client
+from utils.gemini import get_client, generate_content as _gen
 import os
 import secrets
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
@@ -175,6 +175,9 @@ class IngestTextRequest(BaseModel):
 class IngestResponse(BaseModel):
     documents_processed: int
     triples_extracted: int
+    # Documents that were stored (metadata + chunks) but whose concept
+    # extraction failed, e.g. Gemini overloaded. Re-ingest them later.
+    failed: list[dict] = []
 
 
 class StatsResponse(BaseModel):
@@ -329,7 +332,7 @@ def generate_paper_summary(paper_title: str, text: str, relations: list) -> str:
     """
     
     gemini_client = get_client()
-    response = gemini_client.models.generate_content(
+    response = _gen(gemini_client, what="paper summary",
         model=cfg.LLM_MODEL,
         contents=prompt,
         config=types.GenerateContentConfig(max_output_tokens=512),
@@ -443,25 +446,38 @@ async def ingest_arxiv_endpoint(req: IngestURLRequest):
     docs = fetch_foundational(req.arxiv_query, max_results=req.max_results)
     total_triples = 0
 
+    failed: list[dict] = []
+
     for doc in docs:
-        text = f"{doc['title']}. {doc['abstract']}"
-        
-        # Safely get the published date
+        # Upsert the paper FIRST and use the name it resolves to everywhere
+        # below. The merger may match this title to an existing node with
+        # different casing (e.g. a citation stub "Attention is All you Need"
+        # for arXiv's "Attention Is All You Need"); using the raw fetched title
+        # afterwards would miss that node and skip chunk indexing.
+        paper_name = merger.upsert_paper(doc) or doc["title"]
+        doc = {**doc, "title": paper_name}
+
+        text = f"{paper_name}. {doc['abstract']}"
         pub_date = doc.get("published_date") or "Unknown"
 
-        # Pass the date into the extractor
-        triples, results, contributions = extract_triples_results_contributions(text, source_id=doc["id"], published_date=pub_date, paper_title=doc["title"])
-
-        # Store paper as a first-class :Paper node (metadata + author/citation subgraph)
-        merger.upsert_paper(doc)
+        try:
+            triples, results, contributions = extract_triples_results_contributions(
+                text, source_id=doc["id"], published_date=pub_date, paper_title=paper_name
+            )
+        except ExtractionError as exc:
+            logger.warning("Ingest: %s", exc)
+            failed.append({"title": paper_name, "error": str(exc.__cause__ or exc)[:300]})
+            triples, results, contributions = [], [], []
 
         # paper_name anchors the paper node to the entities extracted from its
         # own abstract (:Paper)-[:MENTIONS]->(:Entity), so it is never an orphan.
-        merger.upsert_document_triples(triples, doc["id"], paper_name=doc["title"])
+        merger.upsert_document_triples(triples, doc["id"], paper_name=paper_name)
         merger.upsert_results(results, doc["id"])
         # Reified contributions linked back to the :Paper node (keyed on title).
-        merger.upsert_contributions(contributions, doc["id"], paper_name=doc["title"])
+        merger.upsert_contributions(contributions, doc["id"], paper_name=paper_name)
 
+        # Chunks are indexed even when extraction failed, so the abstract is
+        # still searchable.
         retriever.index_document(doc)
         total_triples += len(triples)
 
@@ -471,7 +487,8 @@ async def ingest_arxiv_endpoint(req: IngestURLRequest):
 
     return IngestResponse(
         documents_processed=len(docs),
-        triples_extracted=total_triples
+        triples_extracted=total_triples,
+        failed=failed,
     )
 
 
@@ -481,34 +498,40 @@ async def ingest_text_endpoint(req: IngestTextRequest):
         raise HTTPException(503, "Agent not initialised")
 
     doc_id = req.doc_id or req.title
-    
-    # Pass the date into the extractor
-    triples, results, contributions = extract_triples_results_contributions(req.text, source_id=doc_id, published_date=req.published_date, paper_title=req.title)
 
-    # Persist the date in Neo4j
-    merger.upsert_entity(req.title, "Document", {
+    # Upsert first; use the canonical name it resolves to (see /ingest/arxiv).
+    title = merger.upsert_entity(req.title, "Document", {
         "text": req.text,
         "published_date": req.published_date,
-    })
-    
-    merger.upsert_document_triples(triples, doc_id, paper_name=req.title)
+    }) or req.title
+
+    failed: list[dict] = []
+    try:
+        triples, results, contributions = extract_triples_results_contributions(
+            req.text, source_id=doc_id, published_date=req.published_date, paper_title=title
+        )
+    except ExtractionError as exc:
+        logger.warning("Ingest: %s", exc)
+        failed.append({"title": title, "error": str(exc.__cause__ or exc)[:300]})
+        triples, results, contributions = [], [], []
+
+    merger.upsert_document_triples(triples, doc_id, paper_name=title)
     merger.upsert_results(results, doc_id)
     # Reified contributions linked back to the :Document node (keyed on title).
-    merger.upsert_contributions(contributions, doc_id, paper_name=req.title)
+    merger.upsert_contributions(contributions, doc_id, paper_name=title)
 
-    # Pass the date into the vector database
     retriever.index_document({
-        "id": doc_id, 
-        "title": req.title, 
+        "id": doc_id,
+        "title": title,
         "abstract": req.text[:2000],
         "published_date": req.published_date
     })
 
     # Live-stream this document's subgraph to connected WS viewers. The text
     # path has no author/citation metadata, so pass a title-only doc.
-    broadcast_delta({"title": req.title}, triples, results)
+    broadcast_delta({"title": title}, triples, results)
 
-    return IngestResponse(documents_processed=1, triples_extracted=len(triples))
+    return IngestResponse(documents_processed=1, triples_extracted=len(triples), failed=failed)
 
 
 @app.post("/ingest/pdf", response_model=IngestResponse, dependencies=[Depends(verify_ingestion_password)])
@@ -555,14 +578,22 @@ async def ingest_pdf_endpoint(
         resolved_title = "Untitled PDF"
     doc_id = resolved_title
 
-    triples, results = extract_triples_and_results(
-        text, source_id=doc_id, published_date=published_date, paper_title=resolved_title
-    )
-
-    merger.upsert_entity(resolved_title, "Document", {
+    # Upsert first; use the canonical name it resolves to (see /ingest/arxiv).
+    resolved_title = merger.upsert_entity(resolved_title, "Document", {
         "text": text,
         "published_date": published_date,
-    })
+    }) or resolved_title
+
+    failed: list[dict] = []
+    try:
+        triples, results = extract_triples_and_results(
+            text, source_id=doc_id, published_date=published_date, paper_title=resolved_title
+        )
+    except ExtractionError as exc:
+        logger.warning("Ingest: %s", exc)
+        failed.append({"title": resolved_title, "error": str(exc.__cause__ or exc)[:300]})
+        triples, results = [], []
+
     merger.upsert_document_triples(triples, doc_id, paper_name=resolved_title)
     merger.upsert_results(results, doc_id)
 
@@ -575,7 +606,7 @@ async def ingest_pdf_endpoint(
 
     broadcast_delta({"title": resolved_title}, triples, results)
 
-    return IngestResponse(documents_processed=1, triples_extracted=len(triples))
+    return IngestResponse(documents_processed=1, triples_extracted=len(triples), failed=failed)
 
 
 @app.get("/stats", response_model=StatsResponse)
