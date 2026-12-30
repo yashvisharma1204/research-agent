@@ -45,3 +45,11 @@ def test_helpers():
     assert _norm_query('  "Attention Is All You Need"? ') == "attention is all you need"
     assert _year_of("2021-06-17", None) == 2021
     assert _year_of("Unknown", "2019") == 2019
+
+
+def test_stub_papers_only_used_on_exact_match():
+    rows = [{"name": "Attention is All you Need", "type": "Paper", "stub": True}]
+    assert GraphRetriever._rows_to_candidates(None, rows, exact=False) == []
+    assert [c.key for c in GraphRetriever._rows_to_candidates(None, rows, exact=True)] == [
+        "Attention is All you Need"
+    ]

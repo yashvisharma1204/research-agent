@@ -345,6 +345,7 @@ label {
   color: var(--text-2, #475569); backdrop-filter: blur(12px); white-space: nowrap;
 }
 .graph-ctrl-btn:hover { color: var(--text-1, #1e293b); border-color: var(--border-hover, #a1a1aa); }
+.graph-ctrl-btn.active { color: var(--accent); border-color: var(--accent); }
 .graph-search-wrap .graph-ctrl-btn { border: none; padding: 2px 6px; background: transparent; }
 
 /* ── EDGE LABELS ── */
@@ -880,6 +881,8 @@ label {
           <button class="graph-ctrl-btn" title="Clear search" onclick="clearGraphSearch()">✕</button>
         </div>
         <button class="graph-ctrl-btn fit-btn" title="Reset / fit to view" onclick="fitGraphToView()">⤢ Fit</button>
+        <button class="graph-ctrl-btn" id="btnToggleStubs" onclick="toggleStubs()"
+                title="Papers known only from reference lists (title only, no content)">Show cited papers</button>
       </div>
 
       <!-- Stacked Sticky Index Tabs flush to the left boundary -->
@@ -1124,6 +1127,8 @@ async function refreshStats() {
     document.getElementById('statEntities').textContent  = d.entities          ?? '—';
     document.getElementById('statRelations').textContent = d.relations          ?? '—';
     document.getElementById('statPapers').textContent    = d.papers             ?? '—';
+    document.getElementById('statPapers').title = d.cited_stubs
+      ? `${d.papers} ingested · ${d.cited_stubs} more known only from reference lists` : '';
     document.getElementById('statVectors').textContent   = d.vector_index_size  ?? '—';
   } catch {}
 }
@@ -1370,9 +1375,19 @@ function showInGraph(name) {
 }
 
 // ── GRAPH ──
+// Citation stubs (title-only papers from reference lists) are hidden by default.
+let showStubs = false;
+function toggleStubs() {
+  showStubs = !showStubs;
+  const b = document.getElementById('btnToggleStubs');
+  b.textContent = showStubs ? 'Hide cited papers' : 'Show cited papers';
+  b.classList.toggle('active', showStubs);
+  loadGraph();
+}
+
 async function loadGraph() {
   try {
-    const raw = await (await fetch(BASE()+'/graph?limit=250')).json();
+    const raw = await (await fetch(BASE()+'/graph?limit=250' + (showStubs ? '&include_stubs=true' : ''))).json();
     graphNodes = raw.nodes||[]; graphLinks = raw.links||raw.relations||[];
     activeCategories = new Set(graphNodes.map(n => n.type||'Unknown'));
     renderGraph(graphNodes, graphLinks);

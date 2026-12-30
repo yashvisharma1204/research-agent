@@ -40,6 +40,11 @@ ONTOLOGY_LABELS = {
 }
 
 
+# A "stub" paper is a title-only :Paper created from another paper's reference
+# list. New stubs get `stub: true`; nodes from before the flag existed are
+# treated as stubs when they have no text. Use as: STUB_PREDICATE.format(v="n")
+STUB_PREDICATE = "(coalesce({v}.type, '') = 'Paper' AND coalesce({v}.stub, {v}.text IS NULL OR {v}.text = ''))"
+
 ORIGIN_PREDICATES = {"proposes", "introduces", "presents"}
 NON_ORIGIN_TYPES = {"Paper", "Author", "Organisation", "Metric", "Unknown", "Contribution"}
 
@@ -437,6 +442,10 @@ class KGMerger:
         RETURN p.name AS name, p.url AS url
         """
         with self.driver.session() as s:
+            out["stubs_marked"] = s.run(
+                "MATCH (p:Entity) WHERE p.type = 'Paper' AND p.stub IS NULL "
+                "SET p.stub = (p.text IS NULL OR p.text = '') RETURN count(p) AS n"
+            ).single()["n"]
             out["introduces_from_triples"] = s.run(
                 q_triples, preds=list(ORIGIN_PREDICATES), skip=list(NON_ORIGIN_TYPES)
             ).single()["n"]
@@ -502,6 +511,8 @@ class KGMerger:
             # :Author entities (which flood the graph + vector index). Still
             # fully queryable via p.authors. See cfg.EXTRACT_AUTHORS.
             "authors": authors,
+            # Fully ingested: no longer a citation stub (if it was one).
+            "stub": False,
         }
         # Don't let a sparser source wipe good metadata. The arXiv fallback has
         # no citation count, venue or year; writing 0/"" would overwrite values
@@ -567,6 +578,8 @@ class KGMerger:
             MATCH (dst:Entity {name: $dst})
             WHERE src <> dst
             MERGE (src)-[:CITES]->(dst)
+            // Stub unless the cited paper was already ingested with its text.
+            SET dst.stub = coalesce(dst.stub, dst.text IS NULL OR dst.text = '')
             """
             with self.driver.session() as s:
                 try:
@@ -765,8 +778,11 @@ class KGMerger:
             rels = s.run("MATCH ()-[r:RELATION]->() RETURN count(r) AS c").single()["c"]
             # Count papers by real :Paper label OR legacy type string (pre-migration nodes).
             papers = s.run(
-                "MATCH (n:Entity) WHERE n:Paper OR n.type IN ['Paper', 'Document'] "
-                "RETURN count(n) AS c"
+                "MATCH (n:Entity) WHERE (n:Paper OR n.type IN ['Paper', 'Document']) "
+                f"AND NOT {STUB_PREDICATE.format(v='n')} RETURN count(n) AS c"
+            ).single()["c"]
+            cited_stubs = s.run(
+                f"MATCH (n:Entity) WHERE {STUB_PREDICATE.format(v='n')} RETURN count(n) AS c"
             ).single()["c"]
             vectors = s.run("MATCH (c:Chunk) WHERE c.embedding IS NOT NULL RETURN count(c) AS c").single()["c"]
             authors = s.run("MATCH (n:Author) RETURN count(n) AS c").single()["c"]
@@ -777,6 +793,7 @@ class KGMerger:
             "entities": nodes,
             "relations": rels,
             "papers": papers,
+            "cited_stubs": cited_stubs,
             "vectors": vectors,
             "authors": authors,
             "results": results,

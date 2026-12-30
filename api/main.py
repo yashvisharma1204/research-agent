@@ -27,7 +27,7 @@ import fitz  # PyMuPDF — PDF text extraction
 from api.graph_events import hub
 
 from config import cfg
-from graph.merger import KGMerger
+from graph.merger import KGMerger, STUB_PREDICATE
 from graph.neo4j_client import get_driver
 from ingestion.extractors import ExtractionError, extract_triples, extract_triples_and_results, extract_triples_results_contributions
 from ingestion.fetchers import fetch_foundational
@@ -183,8 +183,9 @@ class IngestResponse(BaseModel):
 class StatsResponse(BaseModel):
     entities: int
     relations: int
-    papers: int
+    papers: int                # fully ingested papers/documents
     vector_index_size: int
+    cited_stubs: int = 0       # title-only papers known only from reference lists
     authors: int = 0
     results: int = 0
 
@@ -619,6 +620,7 @@ async def stats():
         entities=graph_stats["entities"],
         relations=graph_stats["relations"],
         papers=graph_stats["papers"],
+        cited_stubs=graph_stats.get("cited_stubs", 0),
         vector_index_size=graph_stats.get("vectors", 0),
         authors=graph_stats.get("authors", 0),
         results=graph_stats.get("results", 0),
@@ -700,8 +702,12 @@ async def get_ingestion_history():
         return {"history": []}
 
 @app.get("/graph", response_model=GraphResponse)
-async def get_graph(limit: int = 120):
-    """Returns graph nodes and edges for visualizer UI."""
+async def get_graph(limit: int = 120, include_stubs: bool = False):
+    """Returns graph nodes and edges for visualizer UI.
+
+    Citation stubs (title-only papers from reference lists, with their CITES
+    edges) are hidden unless include_stubs=true; otherwise a single paper's
+    reference list would bury its extracted concepts."""
     if not merger:
         raise HTTPException(503, "Agent not initialised")
 
@@ -712,6 +718,7 @@ async def get_graph(limit: int = 120):
     #    first-class :Contribution. The paper url is passed through for the drawer.
     relation_cypher = """
     MATCH (s:Entity)-[r:RELATION]->(o:Entity)
+    WHERE $include_stubs OR NOT (""" + STUB_PREDICATE.format(v="s") + " OR " + STUB_PREDICATE.format(v="o") + """)
     OPTIONAL MATCH (sp:Paper)-[:RELATION {type:'makes_claim'}]->(s)
       WHERE s:Contribution
     OPTIONAL MATCH (op:Paper)-[:RELATION {type:'makes_claim'}]->(o)
@@ -732,6 +739,7 @@ async def get_graph(limit: int = 120):
     #    literal "Result" type for palette colouring on the frontend.
     structural_cypher = """
     MATCH (a)-[r:AUTHORED|CITES|ACHIEVES|ON|MEASURED_BY|MENTIONS]->(b)
+    WHERE $include_stubs OR NOT (""" + STUB_PREDICATE.format(v="a") + " OR " + STUB_PREDICATE.format(v="b") + """)
     OPTIONAL MATCH (ap:Paper)-[:RELATION {type:'makes_claim'}]->(a)
       WHERE a:Contribution
     OPTIONAL MATCH (bp:Paper)-[:RELATION {type:'makes_claim'}]->(b)
@@ -754,6 +762,7 @@ async def get_graph(limit: int = 120):
     isolated_cypher = """
     MATCH (n)
     WHERE (n:Entity OR n:Result)
+      AND ($include_stubs OR NOT """ + STUB_PREDICATE.format(v="n") + """)
     OPTIONAL MATCH (np:Paper)-[:RELATION {type:'makes_claim'}]->(n)
       WHERE n:Contribution
     RETURN
@@ -795,10 +804,10 @@ async def get_graph(limit: int = 120):
             nodes_map[node_id] = node
 
     with get_driver().session() as session:
-        relation_records = session.run(relation_cypher, limit=limit).data()
-        structural_records = session.run(structural_cypher, limit=limit).data()
+        relation_records = session.run(relation_cypher, limit=limit, include_stubs=include_stubs).data()
+        structural_records = session.run(structural_cypher, limit=limit, include_stubs=include_stubs).data()
         # Allow enough headroom to backfill isolated nodes up to the node budget.
-        isolated_records = session.run(isolated_cypher, node_limit=limit * 4).data()
+        isolated_records = session.run(isolated_cypher, node_limit=limit * 4, include_stubs=include_stubs).data()
 
     for rec in relation_records:
         s_id = rec.get("s_name")

@@ -15,7 +15,7 @@ from neo4j import Driver
 from google.genai import types
 
 from config import cfg, get_predicate_weight
-from graph.merger import extract_arxiv_id
+from graph.merger import STUB_PREDICATE, extract_arxiv_id
 from rag.router import route_query
 from utils.embedder import encode as _encode, chunk_text as _chunk_text
 from utils.gemini import get_client, generate_content as _gen
@@ -109,6 +109,7 @@ WITH n, o ORDER BY coalesce(toInteger(left(o.published_date, 4)), toInteger(o.ye
                    coalesce(o.citations, 0) DESC
 WITH n, collect(o)[0] AS o
 RETURN n.name AS name, n.type AS type, n.citations AS citations,
+       """ + STUB_PREDICATE.format(v="n") + """ AS stub,
        n.mention_count AS mentions, n.published_date AS pd, n.year AS year,
        o.name AS o_name, o.type AS o_type, o.citations AS o_citations,
        o.mention_count AS o_mentions, o.published_date AS o_pd, o.year AS o_year
@@ -213,6 +214,10 @@ class GraphRetriever:
         for r in rows:
             if r.get("type") == "Contribution":
                 continue
+            # Citation stubs (title-only papers from reference lists) carry no
+            # content; only use one when the user named it exactly.
+            if r.get("stub") and not exact:
+                continue
             if r.get("o_name"):
                 # Concept with a known origin: the origin paper is the candidate.
                 key, ctype = r["o_name"], r.get("o_type") or "Paper"
@@ -248,6 +253,8 @@ class GraphRetriever:
         cypher = """
         MATCH (n:Entity)
         WHERE toLower(n.name) IN $names
+           // Parenthesised abbreviation: "lora" -> "Low-Rank Adaptation (LoRA)"
+           OR ANY(x IN $names WHERE size(x) >= 2 AND toLower(n.name) CONTAINS '(' + x + ')')
            OR ($aid <> '' AND (n.arxiv_id = $aid OR n.url =~ $url_re))
         """ + _CANDIDATE_RETURN
         try:
