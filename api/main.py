@@ -17,7 +17,7 @@ import asyncio
 import logging
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile, WebSocket, WebSocketDisconnect, status
+from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, UploadFile, WebSocket, WebSocketDisconnect, status
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from google.genai import types
@@ -27,10 +27,11 @@ import fitz  # PyMuPDF — PDF text extraction
 from api.graph_events import hub
 
 from config import cfg
-from graph.merger import KGMerger, STUB_PREDICATE
+from graph.merger import KGMerger, STUB_PREDICATE, extract_arxiv_id
 from graph.neo4j_client import get_driver
 from ingestion.extractors import ExtractionError, extract_triples, extract_triples_and_results, extract_triples_results_contributions
 from ingestion.fetchers import fetch_foundational
+from ingestion import fulltext
 from rag.retriever import Retriever
 from rag.synthesiser import Synthesiser
 from utils.gemini import get_client, generate_content as _gen
@@ -178,6 +179,8 @@ class IngestResponse(BaseModel):
     # Documents that were stored (metadata + chunks) but whose concept
     # extraction failed, e.g. Gemini overloaded. Re-ingest them later.
     failed: list[dict] = []
+    # Papers queued for background full-text extraction (PDF body).
+    fulltext_queued: int = 0
 
 
 class StatsResponse(BaseModel):
@@ -440,7 +443,7 @@ async def backfill_origins():
 
 
 @app.post("/ingest/arxiv", response_model=IngestResponse, dependencies=[Depends(verify_ingestion_password)])
-async def ingest_arxiv_endpoint(req: IngestURLRequest):
+async def ingest_arxiv_endpoint(req: IngestURLRequest, background_tasks: BackgroundTasks):
     if not merger or not retriever:
         raise HTTPException(503, "Agent not initialised")
 
@@ -448,6 +451,7 @@ async def ingest_arxiv_endpoint(req: IngestURLRequest):
     total_triples = 0
 
     failed: list[dict] = []
+    fulltext_jobs: list[dict] = []
 
     for doc in docs:
         # Upsert the paper FIRST and use the name it resolves to everywhere
@@ -486,10 +490,34 @@ async def ingest_arxiv_endpoint(req: IngestURLRequest):
         # D3 canvas animates this document in as it lands.
         broadcast_delta(doc, triples, results)
 
+        # Queue full-text extraction (method/experiments/results) unless this
+        # paper's body was already processed successfully.
+        if cfg.FULLTEXT_ENABLED:
+            arxiv_id = (
+                extract_arxiv_id(doc.get("arxiv_id", ""))
+                or extract_arxiv_id(doc.get("id", ""))
+                or extract_arxiv_id(doc.get("url", ""))
+            )
+            pdf_url = doc.get("pdf_url", "")
+            if (arxiv_id or pdf_url) and fulltext.current_status(merger, paper_name) != "done":
+                fulltext._set_status(merger, paper_name, "pending")
+                fulltext_jobs.append({
+                    "paper_name": paper_name, "source_id": doc["id"],
+                    "published_date": pub_date, "abstract": doc.get("abstract", ""),
+                    "arxiv_id": arxiv_id, "pdf_url": pdf_url,
+                })
+
+    if fulltext_jobs:
+        # Runs after the response is sent; graph updates stream over the WS.
+        background_tasks.add_task(
+            fulltext.run_enrichment_jobs, fulltext_jobs, merger, retriever, broadcast_delta
+        )
+
     return IngestResponse(
         documents_processed=len(docs),
         triples_extracted=total_triples,
         failed=failed,
+        fulltext_queued=len(fulltext_jobs),
     )
 
 
@@ -689,6 +717,7 @@ async def get_ingestion_history():
         e.type AS type,
         size(coalesce(e.text, '')) AS text_length,
         e.published_date AS published_date,
+        e.fulltext_status AS fulltext_status,
         coalesce(e.created, e.updated, 0) AS created
     ORDER BY created DESC, title ASC
     LIMIT 20

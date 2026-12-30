@@ -70,6 +70,8 @@ def _doc(
     venue: str = "",
     year: str = "",
     references: list[str] | None = None,
+    arxiv_id: str = "",
+    pdf_url: str = "",
 ) -> dict:
     return {
         "id": doc_id,
@@ -83,6 +85,8 @@ def _doc(
         "venue": venue,
         "year": year,
         "references": references or [],
+        "arxiv_id": arxiv_id,
+        "pdf_url": pdf_url,
     }
 
 
@@ -241,7 +245,7 @@ def fetch_by_title(title: str, max_results: int = 5) -> list[dict]:
     params = {
         "query": f'"{query}"',
         "limit": max_results,
-        "fields": "title,abstract,authors,year,publicationDate,citationCount,externalIds,venue,references.title",
+        "fields": "title,abstract,authors,year,publicationDate,citationCount,externalIds,venue,openAccessPdf,references.title",
     }
     try:
         data = _s2_search(params)
@@ -270,6 +274,8 @@ def fetch_by_title(title: str, max_results: int = 5) -> list[dict]:
                 ref.get("title", "") for ref in (paper.get("references") or [])
                 if ref.get("title")
             ],
+            arxiv_id=(paper.get("externalIds") or {}).get("ArXiv", "") or "",
+            pdf_url=(paper.get("openAccessPdf") or {}).get("url", "") or "",
         ))
 
     if results:
@@ -311,7 +317,7 @@ def fetch_by_citations(topic: str, max_results: int = 10) -> list[dict]:
     params = {
         "query": topic,
         "limit": max_results,
-        "fields": "title,abstract,authors,year,publicationDate,citationCount,externalIds,venue,references.title",
+        "fields": "title,abstract,authors,year,publicationDate,citationCount,externalIds,venue,openAccessPdf,references.title",
     }
     try:
         data = _s2_search(params)
@@ -339,6 +345,8 @@ def fetch_by_citations(topic: str, max_results: int = 10) -> list[dict]:
                 ref.get("title", "") for ref in (paper.get("references") or [])
                 if ref.get("title")
             ],
+            arxiv_id=(paper.get("externalIds") or {}).get("ArXiv", "") or "",
+            pdf_url=(paper.get("openAccessPdf") or {}).get("url", "") or "",
         ))
 
     results.sort(key=lambda x: x.get("citations") or 0, reverse=True)

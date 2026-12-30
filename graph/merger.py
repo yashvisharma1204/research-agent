@@ -526,7 +526,11 @@ class KGMerger:
             del props["published_date"]
         if not authors:
             del props["authors"]
-        arxiv_id = extract_arxiv_id(doc.get("id", "")) or extract_arxiv_id(doc.get("url", ""))
+        arxiv_id = (
+            extract_arxiv_id(doc.get("arxiv_id", ""))
+            or extract_arxiv_id(doc.get("id", ""))
+            or extract_arxiv_id(doc.get("url", ""))
+        )
         if arxiv_id:
             props["arxiv_id"] = arxiv_id
         paper_name = self.upsert_entity(title, "Paper", props)

@@ -1133,6 +1133,10 @@ async function refreshStats() {
   } catch {}
 }
 
+const FULLTEXT_LABEL = {
+  pending: 'processing…', done: 'done', partial: 'partly done (retry by re-ingesting)',
+  failed: 'failed (retry by re-ingesting)', unavailable: 'no PDF available',
+};
 async function loadIngestionHistory() {
   const list = document.getElementById('ingestion-history-list');
   try {
@@ -1141,7 +1145,7 @@ async function loadIngestionHistory() {
     list.innerHTML = data.history.map(item => `
       <li class="history-item">
         <span class="history-title">📚 ${esc(item.title)}</span>
-        <span class="history-meta">${esc(fmt(item.type||'Entity'))} · ${item.text_length} chars</span>
+        <span class="history-meta">${esc(fmt(item.type||'Entity'))} · ${item.text_length} chars${item.fulltext_status ? ' · full text: ' + esc(FULLTEXT_LABEL[item.fulltext_status] || item.fulltext_status) : ''}</span>
       </li>`).join('');
   } catch { list.innerHTML = '<li class="error-text">Failed to load history.</li>'; }
 }

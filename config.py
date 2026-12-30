@@ -48,6 +48,14 @@ class Config:
     # the full author/citation subgraph (still without name embeddings).
     EXTRACT_AUTHORS: bool = os.getenv("EXTRACT_AUTHORS", "false").lower() == "true"
 
+    # Full-text enrichment: after the abstract is ingested, download the PDF
+    # (arXiv or open-access) and extract concepts from the body in a background
+    # task. Each window is one Gemini call, so MAX_WINDOWS bounds the cost.
+    FULLTEXT_ENABLED: bool = os.getenv("FULLTEXT_ENABLED", "true").lower() == "true"
+    FULLTEXT_MAX_WINDOWS: int = int(os.getenv("FULLTEXT_MAX_WINDOWS", "4"))
+    FULLTEXT_WINDOW_CHARS: int = int(os.getenv("FULLTEXT_WINDOW_CHARS", "12000"))
+    FULLTEXT_MAX_CHARS: int = int(os.getenv("FULLTEXT_MAX_CHARS", "120000"))
+
     # Similarity threshold for entity resolution fuzzy merge
     ENTITY_MERGE_THRESHOLD: float = float(os.getenv("ENTITY_MERGE_THRESHOLD", "0.92"))
 

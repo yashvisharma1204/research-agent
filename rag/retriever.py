@@ -535,7 +535,7 @@ class Retriever:
             seeds=tuple(c.as_dict() for c in seeds),
         )
 
-    def index_document(self, doc: dict):
+    def index_document(self, doc: dict, extra_chunk_text: str = ""):
         """Chunk the document, embed each passage, and store :Chunk nodes linked
         to the source :Entity for passage-level semantic retrieval.
 
@@ -576,14 +576,21 @@ class Retriever:
             logger.warning("No Neo4j entity found with name '%s' to attach chunks.", doc_id)
             return
 
-        # Build passage chunks and their embeddings.
-        chunks = _chunk_text(full_text)
+        # Build passage chunks and their embeddings. `extra_chunk_text` (the
+        # paper body from full-text enrichment) is chunked too, but is NOT
+        # stored as the entity's `text`, which stays short because it is fed
+        # into answer prompts and summaries.
+        chunk_source = f"{full_text}\n\n{extra_chunk_text}".strip() if extra_chunk_text else full_text
+        chunks = _chunk_text(chunk_source)
         if not chunks:
             logger.warning("Document '%s' produced no chunks to index.", doc_id)
             return
 
+        # Encode in batches to bound memory on small instances.
         try:
-            embeddings = _encode(chunks)
+            embeddings = []
+            for i in range(0, len(chunks), 32):
+                embeddings.extend(_encode(chunks[i:i + 32]))
         except Exception as exc:
             logger.warning("Chunk embedding failed for '%s': %s", doc_id, exc)
             return
