@@ -139,6 +139,8 @@ app.add_middleware(
 class QueryRequest(BaseModel):
     question: str
     include_context: bool = False
+    # Node name chosen from a "Did you mean...?" list; skips seed guessing.
+    center: str | None = None
 
 
 class QueryResponse(BaseModel):
@@ -152,6 +154,11 @@ class QueryResponse(BaseModel):
     is_faithful: bool         
     critique_notes: str        
     context: dict | None = None
+    # Ranked starting nodes used for retrieval (best first).
+    seeds: list[dict] = []
+    # When true, no answer was produced: ask the user to pick one of `candidates`.
+    needs_disambiguation: bool = False
+    candidates: list[dict] = []
 
 class IngestURLRequest(BaseModel):
     arxiv_query: str
@@ -379,7 +386,16 @@ async def query(req: QueryRequest, role: str = Depends(get_role)):
     if not retriever or not synthesiser:
         raise HTTPException(503, "Agent not initialised")
 
-    context = retriever.retrieve(req.question)
+    context = retriever.retrieve(req.question, center=req.center)
+
+    if context.needs_disambiguation:
+        return QueryResponse(
+            question=req.question, answer="", entity_seeds=[],
+            graph_triple_count=0, vector_result_count=0, route=context.route,
+            model="", is_faithful=True, critique_notes="",
+            needs_disambiguation=True, candidates=list(context.candidates),
+        )
+
     answer_obj = synthesiser.answer(req.question, context)
 
     response = QueryResponse(
@@ -392,6 +408,7 @@ async def query(req: QueryRequest, role: str = Depends(get_role)):
         model=answer_obj.model,
         is_faithful=answer_obj.is_faithful,         # <--- Map it here
         critique_notes=answer_obj.critique_notes,   # <--- Map it here
+        seeds=list(context.seeds),
     )
 
     # Raw retrieval context (graph triples / vector chunks) is admin-only;
@@ -409,6 +426,14 @@ async def query(req: QueryRequest, role: str = Depends(get_role)):
         }
 
     return response
+
+@app.post("/admin/backfill-origins", dependencies=[Depends(verify_ingestion_password)])
+async def backfill_origins():
+    """Derive INTRODUCES edges and arxiv_id for papers ingested before they existed."""
+    if not merger:
+        raise HTTPException(503, "Agent not initialised")
+    return merger.backfill_origins()
+
 
 @app.post("/ingest/arxiv", response_model=IngestResponse, dependencies=[Depends(verify_ingestion_password)])
 async def ingest_arxiv_endpoint(req: IngestURLRequest):

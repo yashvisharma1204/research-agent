@@ -8,11 +8,14 @@ from __future__ import annotations
 
 import logging
 import math
+import re
+from dataclasses import dataclass, field
 from typing import NamedTuple
 from neo4j import Driver
 from google.genai import types
 
 from config import cfg, get_predicate_weight
+from graph.merger import extract_arxiv_id
 from rag.router import route_query
 from utils.embedder import encode as _encode, chunk_text as _chunk_text
 from utils.gemini import get_client
@@ -42,6 +45,75 @@ class RetrievalContext(NamedTuple):
     entity_names: list[str]
     paper_abstracts: tuple[str, ...] = ()
     route: str = "hybrid"
+    # Ranked starting nodes actually used (best first), as plain dicts.
+    seeds: tuple[dict, ...] = ()
+    # Set instead of an answer when several papers match about equally well.
+    needs_disambiguation: bool = False
+    candidates: tuple[dict, ...] = ()
+
+
+@dataclass
+class SeedCandidate:
+    """One possible starting point for traversal.
+
+    Concepts that have a known origin paper are folded into that paper
+    (`key` is the paper title, the concept goes in `via_concepts`), so "LoRA"
+    and the LoRA paper compete as one candidate and the origin paper wins over
+    papers that merely mention LoRA.
+    """
+    key: str
+    type: str = "Unknown"
+    citations: int = 0
+    mentions: int = 1
+    year: int | None = None
+    exact: bool = False
+    via_concepts: set[str] = field(default_factory=set)
+    score: float = 0.0
+
+    @property
+    def is_paper(self) -> bool:
+        return self.type in ("Paper", "Document")
+
+    @property
+    def start_nodes(self) -> list[str]:
+        return [self.key, *sorted(self.via_concepts - {self.key})]
+
+    def as_dict(self) -> dict:
+        return {
+            "name": self.key,
+            "type": self.type,
+            "year": self.year,
+            "citations": self.citations,
+            "score": round(self.score, 3),
+        }
+
+
+def _year_of(published_date, year) -> int | None:
+    """Best-effort 4-digit year from a published_date ('2021-06-17') or year."""
+    for val in (published_date, year):
+        m = re.match(r"\s*(\d{4})", str(val or ""))
+        if m:
+            return int(m.group(1))
+    return None
+
+
+def _norm_query(text: str) -> str:
+    return re.sub(r"\s+", " ", (text or "").strip().strip("\"'`\u201c\u201d\u2018\u2019 .?!")).lower()
+
+
+# Shared Cypher: candidate nodes plus the best origin paper (earliest, then
+# most cited) that INTRODUCES each one.
+_CANDIDATE_RETURN = """
+OPTIONAL MATCH (o:Entity)-[:INTRODUCES]->(n)
+WITH n, o ORDER BY coalesce(toInteger(left(o.published_date, 4)), toInteger(o.year), 9999) ASC,
+                   coalesce(o.citations, 0) DESC
+WITH n, collect(o)[0] AS o
+RETURN n.name AS name, n.type AS type, n.citations AS citations,
+       n.mention_count AS mentions, n.published_date AS pd, n.year AS year,
+       o.name AS o_name, o.type AS o_type, o.citations AS o_citations,
+       o.mention_count AS o_mentions, o.published_date AS o_pd, o.year AS o_year
+LIMIT 100
+"""
 
 
 # ── Unified Graph & Vector Retriever ──────────────────────────────────────────
@@ -134,24 +206,123 @@ class GraphRetriever:
 
         return list(resolved.keys())
 
+    # ── Seed lookup & ranking ─────────────────────────────────────────────────
+
+    def _rows_to_candidates(self, rows: list[dict], exact: bool) -> list[SeedCandidate]:
+        merged: dict[str, SeedCandidate] = {}
+        for r in rows:
+            if r.get("type") == "Contribution":
+                continue
+            if r.get("o_name"):
+                # Concept with a known origin: the origin paper is the candidate.
+                key, ctype = r["o_name"], r.get("o_type") or "Paper"
+                cit, ment = r.get("o_citations"), r.get("o_mentions")
+                year = _year_of(r.get("o_pd"), r.get("o_year"))
+                via = {r["name"]}
+            else:
+                key, ctype = r["name"], r.get("type") or "Unknown"
+                cit, ment = r.get("citations"), r.get("mentions")
+                year = _year_of(r.get("pd"), r.get("year"))
+                via = set()
+            cand = merged.get(key)
+            if cand is None:
+                cand = merged[key] = SeedCandidate(
+                    key=key, type=ctype, citations=int(cit or 0),
+                    mentions=int(ment or 1), year=year,
+                )
+            cand.exact = cand.exact or exact
+            cand.via_concepts |= via
+        return list(merged.values())
+
+    def find_exact(self, query: str, terms: list[str] | None = None) -> list[SeedCandidate]:
+        """Exact lookup before any semantic search: arXiv id, then a
+        case-insensitive full-name match on the query and on *terms*."""
+        names = [_norm_query(x) for x in [query, *(terms or [])] if _norm_query(x)]
+        arxiv_id = extract_arxiv_id(query)
+        if not names and not arxiv_id:
+            return []
+        url_re = (
+            r"(?i).*arxiv\.org/(abs|pdf)/" + re.escape(arxiv_id) + r"(v\d+)?(\.pdf)?/?$"
+            if arxiv_id else "$^"
+        )
+        cypher = """
+        MATCH (n:Entity)
+        WHERE toLower(n.name) IN $names
+           OR ($aid <> '' AND (n.arxiv_id = $aid OR n.url =~ $url_re))
+        """ + _CANDIDATE_RETURN
+        try:
+            with self.driver.session() as s:
+                rows = s.run(cypher, names=names, aid=arxiv_id, url_re=url_re).data()
+        except Exception as exc:
+            logger.warning("Exact lookup failed: %s", exc)
+            return []
+        return self._rows_to_candidates(rows, exact=True)
+
+    def find_fuzzy(self, seeds: list[str]) -> list[SeedCandidate]:
+        """Loose candidates: case-insensitive substring match plus names found
+        through the name-embedding vector index."""
+        if not seeds:
+            return []
+        resolved = self.resolve_seed_entities(seeds)
+        cypher = """
+        MATCH (n:Entity)
+        WHERE n.name IN $resolved
+           OR ANY(s IN $seeds WHERE toLower(n.name) CONTAINS toLower(s))
+        """ + _CANDIDATE_RETURN
+        try:
+            with self.driver.session() as s:
+                rows = s.run(cypher, seeds=seeds, resolved=resolved).data()
+        except Exception as exc:
+            logger.warning("Fuzzy seed lookup failed: %s", exc)
+            return []
+        return self._rows_to_candidates(rows, exact=False)
+
+    @staticmethod
+    def rank_seeds(cands: list[SeedCandidate]) -> list[SeedCandidate]:
+        """Score and sort candidates (best first): exact match, origin-paper
+        status, citation count, mention count and earliest year."""
+        if not cands:
+            return []
+        max_cit = max(c.citations for c in cands)
+        max_men = max(c.mentions for c in cands)
+        years = [c.year for c in cands if c.year]
+        lo, hi = (min(years), max(years)) if years else (0, 0)
+        for c in cands:
+            cit = math.log1p(c.citations) / math.log1p(max_cit) if max_cit else 0.0
+            men = math.log1p(c.mentions) / math.log1p(max_men) if max_men else 0.0
+            early = (hi - c.year) / (hi - lo) if c.year and hi > lo else (1.0 if c.year else 0.0)
+            c.score = (
+                cfg.SEED_W_EXACT * c.exact
+                + cfg.SEED_W_ORIGIN * bool(c.via_concepts)
+                + cfg.SEED_W_CITATIONS * cit
+                + cfg.SEED_W_MENTIONS * men
+                + cfg.SEED_W_EARLIEST * early
+            )
+        return sorted(cands, key=lambda c: c.score, reverse=True)
+
     def multi_hop_traverse(
         self,
         entity_names: list[str],
         limit: int | None = None,
+        seed_nodes: list[str] | None = None,
     ) -> list[GraphTriple]:
         """
         Traverses up to 2 hops across the graph to extract contextual paths,
         incorporating Layer 3 high-signal semantic predicate weighting.
         """
         limit = limit or cfg.GRAPH_TRIPLE_LIMIT
-        if not entity_names:
+        if not entity_names and not seed_nodes:
             return []
+
+        # Ranked start nodes (exact node names) bypass the loose matching below.
+        resolved_seeds = seed_nodes if seed_nodes else self.resolve_seed_entities(entity_names)
+        if seed_nodes:
+            entity_names = []
 
         # Resolve raw seeds to canonical node names via the name-embedding vector
         # index so abbreviations/synonyms reach the right node. Resolved names
         # are exact node names, so they can be matched exactly (index-backed) in
         # addition to the original loose substring match.
-        resolved_seeds = self.resolve_seed_entities(entity_names)
 
         # Variable length multi-hop matching (1 to 2 hops deep) targeting the custom :RELATION edge type.
         # A node seeds the traversal if it matches a resolved name EXACTLY, or if
@@ -262,27 +433,79 @@ class Retriever:
         self.driver = driver
         self.graph = GraphRetriever(driver)
 
-    def retrieve(self, query: str) -> RetrievalContext:
-        route = route_query(query)
-        
-        # 1. Gemini Entity Extraction
-        entity_names = self.graph.extract_entities_from_query(query)
-        
-        # 2. Fallback to Fulltext if Gemini fails to find anything
-        if not entity_names and route in ("cypher", "hybrid"):
-            entity_names = self.graph.fulltext_entity_search(query)
+    def retrieve(self, query: str, center: str | None = None) -> RetrievalContext:
+        """Retrieve context for *query*.
+
+        Order of preference for the starting node(s):
+          1. `center` (a node the user picked in the "Did you mean?" list).
+          2. Exact match: arXiv id or full title/name, on the query itself or on
+             an entity extracted from it. Vector search is not used for seeding.
+          3. Otherwise loose matching (substring + name-embedding index), ranked
+             by `rank_seeds`. If several papers score about the same, return a
+             disambiguation request instead of guessing.
+        The top `SEED_TOP_N` ranked seeds are traversed.
+        """
+        entity_names: list[str] = []
+        ranked: list[SeedCandidate] = []
+        exact_hit = False
+
+        if center:
+            ranked = self.graph.find_exact(center)
+            exact_hit = bool(ranked)
+            entity_names = [center]
+        else:
+            ranked = self.graph.find_exact(query)
+            exact_hit = bool(ranked)
+
+        route = "cypher" if exact_hit else route_query(query)
+
+        if not exact_hit:
+            # Gemini entity extraction, with fulltext as a fallback.
+            entity_names = self.graph.extract_entities_from_query(query)
+            if not entity_names and route in ("cypher", "hybrid"):
+                entity_names = self.graph.fulltext_entity_search(query)
+
+            if route in ("cypher", "hybrid") and entity_names:
+                ranked = self.graph.find_exact(query, entity_names)
+                exact_hit = bool(ranked)
+                if not exact_hit:
+                    ranked = self.graph.find_fuzzy(entity_names)
+
+        ranked = self.graph.rank_seeds(ranked)
+
+        # Ambiguity check: only for lookup-style queries (at most one extracted
+        # entity) matched loosely, so multi-concept questions are not interrupted.
+        if not exact_hit and not center and len(entity_names) <= 1:
+            papers = [c for c in ranked if c.is_paper][: cfg.DISAMBIGUATION_MAX]
+            if len(papers) >= 2 and papers[0].score - papers[1].score < cfg.DISAMBIGUATION_MARGIN:
+                logger.info("Ambiguous query %r: %d close candidates", query, len(papers))
+                return RetrievalContext(
+                    graph_triples=[], vector_results=[], entity_names=entity_names,
+                    route=route, needs_disambiguation=True,
+                    candidates=tuple(c.as_dict() for c in papers),
+                )
+
+        seeds = ranked[: max(1, cfg.SEED_TOP_N)] if ranked else []
+        start_nodes = [n for c in seeds for n in c.start_nodes]
 
         graph_triples: list[GraphTriple] = []
         if route in ("cypher", "hybrid"):
-            graph_triples = self.graph.multi_hop_traverse(entity_names)
-        
-        # 3. Cypher Fallback Logic (Automatically forces hybrid/vector if graph is empty)
+            if start_nodes:
+                graph_triples = self.graph.multi_hop_traverse(
+                    entity_names, seed_nodes=start_nodes
+                )
+            elif entity_names:
+                graph_triples = self.graph.multi_hop_traverse(entity_names)
+
+        # Cypher fallback: with an empty graph result, use vector search too.
         if route == "cypher" and len(graph_triples) == 0:
-            logger.info("Cypher returned 0 triples — auto-falling back to hybrid vector search")
+            logger.info("Cypher returned 0 triples, falling back to hybrid vector search")
             route = "hybrid"
 
+        # Vector search runs only when no exact match anchored the query, or
+        # when the exact match produced nothing from the graph.
         vector_results: list[VectorResult] = []
-        if route in ("vector", "hybrid"):
+        if route in ("vector", "hybrid") and (not exact_hit or not graph_triples):
             vector_results = self.graph.vector_search(query, k=cfg.VECTOR_TOP_K)
 
         paper_abstracts = []
@@ -291,16 +514,18 @@ class Retriever:
             paper_abstracts = self.graph.get_abstracts_for_entities(list(unique_nodes))
 
         logger.info(
-            "Retrieval [%s]: %d entities, %d triples, %d abstracts, %d vectors",
-            route, len(entity_names), len(graph_triples), len(paper_abstracts), len(vector_results)
+            "Retrieval [%s]%s: seeds=%s, %d triples, %d abstracts, %d vectors",
+            route, " exact" if exact_hit else "", [c.key for c in seeds],
+            len(graph_triples), len(paper_abstracts), len(vector_results),
         )
-        
+
         return RetrievalContext(
             graph_triples=graph_triples,
             vector_results=vector_results,
-            entity_names=entity_names,
+            entity_names=[c.key for c in seeds] or entity_names,
             paper_abstracts=tuple(paper_abstracts),
             route=route,
+            seeds=tuple(c.as_dict() for c in seeds),
         )
 
     def index_document(self, doc: dict):

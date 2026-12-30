@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import hashlib
+import re
 import numpy as np
 from neo4j import Driver
 
@@ -37,6 +38,18 @@ ONTOLOGY_LABELS = {
     "Result",
     "Contribution",
 }
+
+
+ORIGIN_PREDICATES = {"proposes", "introduces", "presents"}
+NON_ORIGIN_TYPES = {"Paper", "Author", "Organisation", "Metric", "Unknown", "Contribution"}
+
+_ARXIV_ID_RE = re.compile(r"(?<![\d.])(\d{4}\.\d{4,5})(?:v\d+)?(?![\d])")
+
+
+def extract_arxiv_id(text: str) -> str:
+    """Return the bare arXiv id (e.g. '2005.11401') found in *text*, or ''."""
+    m = _ARXIV_ID_RE.search(text or "")
+    return m.group(1) if m else ""
 
 
 def _type_to_label(entity_type: str | None) -> str | None:
@@ -345,6 +358,7 @@ class KGMerger:
         # 6. Write triples using the resolved names; skip per-triple entity upsert.
         written = 0
         linked_names: set[str] = set()
+        origin_targets: list[str] = []
         for t in triples:
             subj = resolved_name.get((t.subject, t.subject_type), t.subject)
             obj = resolved_name.get((t.obj, t.obj_type), t.obj)
@@ -355,13 +369,84 @@ class KGMerger:
             )
             linked_names.update((subj, obj))
             written += 1
+            if (
+                paper_name
+                and t.predicate in ORIGIN_PREDICATES
+                and subj.strip().lower() == paper_name.strip().lower()
+                and t.obj_type not in NON_ORIGIN_TYPES
+            ):
+                origin_targets.append(obj)
 
         # Anchor the paper/document node to the entities extracted from its own
         # text so it is never an orphan. Uses the post-dedup *resolved* names so
         # the MATCH always hits a node that actually exists.
         if paper_name:
             self._link_paper_to_names(paper_name, linked_names)
+            self.mark_origin(paper_name, origin_targets)
         return written
+
+    def mark_origin(self, paper_name: str, names) -> int:
+        """Record that *paper_name* introduced each entity in *names*:
+        (:Paper)-[:INTRODUCES]->(:Entity). The retriever uses this to send a
+        concept like "LoRA" to the paper that created it instead of papers that
+        only use it. If several papers claim the same concept, the retriever
+        picks the earliest one (then most cited) at query time."""
+        targets = [n for n in {(x or "").strip() for x in names} if n and n != paper_name]
+        if not paper_name or not targets:
+            return 0
+        cypher = """
+        MATCH (p:Entity {name: $paper})
+        UNWIND $names AS target_name
+        MATCH (e:Entity {name: target_name})
+        WHERE e <> p
+        MERGE (p)-[r:INTRODUCES]->(e)
+        ON CREATE SET r.created = timestamp()
+        """
+        with self.driver.session() as s:
+            try:
+                s.run(cypher, paper=paper_name, names=targets)
+            except Exception as exc:
+                logger.debug("INTRODUCES marking failed for '%s': %s", paper_name, exc)
+                return 0
+        return len(targets)
+
+    def backfill_origins(self) -> dict:
+        """One-off migration for data ingested before INTRODUCES existed.
+        Derives INTRODUCES edges from existing proposes/introduces/presents
+        relations and from proposes_method contributions, and fills `arxiv_id`
+        on papers whose url is an arXiv link. Idempotent."""
+        out = {"introduces_from_triples": 0, "introduces_from_contributions": 0, "arxiv_ids": 0}
+        q_triples = """
+        MATCH (p:Entity)-[r:RELATION]->(e:Entity)
+        WHERE p.type = 'Paper' AND r.type IN $preds
+          AND NOT coalesce(e.type, 'Unknown') IN $skip AND e <> p
+        MERGE (p)-[:INTRODUCES]->(e)
+        RETURN count(*) AS n
+        """
+        q_contrib = """
+        MATCH (p:Entity)-[:RELATION {type: 'makes_claim'}]->(c:Entity {kind: 'proposes_method'})
+              -[:RELATION {type: 'via'}]->(m:Entity)
+        WHERE p.type = 'Paper' AND m <> p
+        MERGE (p)-[:INTRODUCES]->(m)
+        RETURN count(*) AS n
+        """
+        q_ids = """
+        MATCH (p:Entity)
+        WHERE p.type = 'Paper' AND p.arxiv_id IS NULL AND p.url IS NOT NULL
+          AND p.url CONTAINS 'arxiv.org/'
+        RETURN p.name AS name, p.url AS url
+        """
+        with self.driver.session() as s:
+            out["introduces_from_triples"] = s.run(
+                q_triples, preds=list(ORIGIN_PREDICATES), skip=list(NON_ORIGIN_TYPES)
+            ).single()["n"]
+            out["introduces_from_contributions"] = s.run(q_contrib).single()["n"]
+            for rec in s.run(q_ids).data():
+                aid = extract_arxiv_id(rec["url"])
+                if aid:
+                    s.run("MATCH (p:Entity {name: $n}) SET p.arxiv_id = $a", n=rec["name"], a=aid)
+                    out["arxiv_ids"] += 1
+        return out
 
     def _link_paper_to_names(self, paper_name: str, names) -> int:
         """MERGE (:Paper)-[:MENTIONS]->(:Entity) for each resolved entity name.
@@ -418,6 +503,9 @@ class KGMerger:
             # fully queryable via p.authors. See cfg.EXTRACT_AUTHORS.
             "authors": authors,
         }
+        arxiv_id = extract_arxiv_id(doc.get("id", "")) or extract_arxiv_id(doc.get("url", ""))
+        if arxiv_id:
+            props["arxiv_id"] = arxiv_id
         paper_name = self.upsert_entity(title, "Paper", props)
 
         # Only build the embedded author/citation subgraph when explicitly
@@ -604,6 +692,9 @@ class KGMerger:
                     obj_type=c.via_type or "ArchitecturalInnovation",
                     skip_entity_upsert=True,
                 )
+                # A paper that proposes a method introduces its mechanism.
+                if paper_name and kind == "proposes_method":
+                    self.mark_origin(paper_name, [c.via])
             written += 1
         return written
 

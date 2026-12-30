@@ -271,6 +271,18 @@ label {
 .route-cypher { background: #fef3c7; color: #92400e; border: 1px solid #fde68a; }
 .route-vector { background: #dcfce7; color: #166534; border: 1px solid #bbf7d0; }
 
+.didyoumean { margin-top: 6px; display: flex; flex-direction: column; gap: 6px; }
+.dym-item {
+  text-align: left; cursor: pointer; padding: 8px 10px; border-radius: 6px;
+  background: var(--surface-1, #fff); color: var(--text-1); border: 1px solid var(--border);
+  font: inherit;
+}
+.dym-item:hover { border-color: var(--accent); }
+.dym-title { font-weight: 600; font-size: 12px; }
+.dym-meta { font-size: 11px; opacity: 0.7; margin-top: 2px; }
+.seed-line { margin-top: 8px; font-size: 11px; opacity: 0.75; }
+.seed-line button { background: none; border: none; color: var(--accent); cursor: pointer; font: inherit; padding: 0; text-decoration: underline; }
+
 .chat-input-area {
   padding: 10px 12px;
   border-top: 1px solid var(--border);
@@ -1296,23 +1308,58 @@ function ingestText() {
 }
 
 // ── QUERY ──
-async function sendQuery() {
-  const input = document.getElementById('queryInput'), q = input.value.trim(); if (!q) return;
+async function sendQuery(overrideQ, center) {
+  const input = document.getElementById('queryInput');
+  const q = (typeof overrideQ === 'string' ? overrideQ : input.value).trim(); if (!q) return;
   const chatArea = document.getElementById('chatArea'), btn = document.getElementById('btnSendQuery');
-  chatArea.innerHTML += `<div class="message user"><div class="msg-bubble">${esc(q)}</div></div>`;
+  if (!center) chatArea.innerHTML += `<div class="message user"><div class="msg-bubble">${esc(q)}</div></div>`;
   input.value = ''; chatArea.scrollTop = chatArea.scrollHeight; btn.disabled = true;
   try {
     const d = await (await fetch(BASE()+'/query',{
       method:'POST',
       headers:{ 'Content-Type':'application/json', ...(authHeader ? { 'Authorization': authHeader } : {}) },
-      body:JSON.stringify({question:q,include_context:true})
+      body:JSON.stringify({question:q,include_context:true,center:center||null})
     })).json();
+
+    if (d.needs_disambiguation) {
+      _dymQuestion = q;
+      _dymCandidates = d.candidates || [];
+      const items = _dymCandidates.map((c, i) => {
+        const meta = [c.year || 'year unknown', (c.citations||0).toLocaleString() + ' citations'].join(' · ');
+        return `<button class="dym-item" onclick="pickCandidate(${i})"><div class="dym-title">${esc(c.name)}</div><div class="dym-meta">${esc(meta)}</div></button>`;
+      }).join('');
+      chatArea.innerHTML += `<div class="message assistant"><div class="msg-bubble"><div>Did you mean&hellip;?</div><div class="didyoumean">${items}</div></div></div>`;
+      return;
+    }
+
     const route = (d.routing_strategy||d.route||'HYBRID').toLowerCase();
     const cls = route.includes('cypher')?'route-cypher':route.includes('vector')?'route-vector':'route-hybrid';
-    chatArea.innerHTML += `<div class="message assistant"><div class="msg-bubble"><span class="route-tag ${cls}">${esc(route.toUpperCase())}</span><div>${mdLite(d.answer||d.response||'No response.')}</div></div></div>`;
+    const top = (d.seeds || [])[0];
+    const seedLine = top
+      ? `<div class="seed-line">Centred on <b>${esc(top.name)}</b>${top.year ? ' (' + top.year + ')' : ''} &middot; <button onclick="showInGraph(${JSON.stringify(top.name).replace(/"/g,'&quot;')})">show in graph</button></div>`
+      : '';
+    chatArea.innerHTML += `<div class="message assistant"><div class="msg-bubble"><span class="route-tag ${cls}">${esc(route.toUpperCase())}</span><div>${mdLite(d.answer||d.response||'No response.')}</div>${seedLine}</div></div>`;
   } catch {
     chatArea.innerHTML += `<div class="message assistant"><div class="msg-bubble" style="color:#f87171">Failed to reach RAG service.</div></div>`;
   } finally { btn.disabled = false; chatArea.scrollTop = chatArea.scrollHeight; }
+}
+
+// "Did you mean...?" state + handlers
+let _dymQuestion = '', _dymCandidates = [];
+function pickCandidate(i) {
+  const c = _dymCandidates[i]; if (!c) return;
+  const chatArea = document.getElementById('chatArea');
+  chatArea.innerHTML += `<div class="message user"><div class="msg-bubble">${esc(c.name)}</div></div>`;
+  sendQuery(_dymQuestion, c.name);
+}
+
+// Pan the graph view to a node by name (if it is currently loaded).
+function showInGraph(name) {
+  const node = (gfx.nodes || []).find(n => (n.name || n.id) === name);
+  if (!node) { alert('That node is not in the loaded graph view.'); return; }
+  if (typeof highlightNeighborhood === 'function') highlightNeighborhood(node);
+  centerOnNode(node, 1.3);
+  document.getElementById('graphSvg').scrollIntoView({ behavior: 'smooth', block: 'center' });
 }
 
 // ── GRAPH ──

@@ -57,6 +57,22 @@ class Config:
     SEED_RESOLUTION_THRESHOLD: float = float(os.getenv("SEED_RESOLUTION_THRESHOLD", "0.55"))
     SEED_RESOLUTION_TOP_K: int = int(os.getenv("SEED_RESOLUTION_TOP_K", "3"))
 
+    # Seed ranking (retrieval). Each candidate starting node is scored as
+    #   exact*W_EXACT + origin*W_ORIGIN + citations*W_CITATIONS
+    #   + mentions*W_MENTIONS + earliness*W_EARLIEST
+    # where the last three are normalised to 0..1 across the candidates.
+    SEED_TOP_N: int = int(os.getenv("SEED_TOP_N", "2"))
+    SEED_W_EXACT: float = float(os.getenv("SEED_W_EXACT", "5.0"))
+    SEED_W_ORIGIN: float = float(os.getenv("SEED_W_ORIGIN", "3.0"))
+    SEED_W_CITATIONS: float = float(os.getenv("SEED_W_CITATIONS", "2.0"))
+    SEED_W_MENTIONS: float = float(os.getenv("SEED_W_MENTIONS", "1.0"))
+    SEED_W_EARLIEST: float = float(os.getenv("SEED_W_EARLIEST", "0.5"))
+
+    # Disambiguation: ask "Did you mean...?" when the two best papers score
+    # within this margin of each other.
+    DISAMBIGUATION_MARGIN: float = float(os.getenv("DISAMBIGUATION_MARGIN", "0.75"))
+    DISAMBIGUATION_MAX: int = int(os.getenv("DISAMBIGUATION_MAX", "5"))
+
 
 cfg = Config()
 
