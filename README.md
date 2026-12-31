@@ -116,3 +116,6 @@ python3.11 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 uvicorn api.main:app --reload          # API docs at http://localhost:8000/docs
 ```
+
+# Checkout
+https://extraordinary-axolotl-c63e93.netlify.app 
