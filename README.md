@@ -24,6 +24,9 @@ Ask it a question and it finds the right starting point in that graph, follows t
 
 The graph grows with every paper you add, and you can watch it grow live in the browser.
 
+<img width="2972" height="1512" alt="image" src="https://github.com/user-attachments/assets/882532e9-0c7d-4d56-a992-e5d8d5a5e4b5" />
+
+
 ## Why a graph and not just vector search
 
 Vector search finds passages that *sound like* the question. It can't follow a chain like *LoRA → addresses → costly full fine-tuning → compared against → adapter layers*, and it has no idea which paper came first. A graph stores those links explicitly, so an answer can be assembled from connected facts with a clear source for each one. This project uses both: the graph for structure, vectors for the wording the graph doesn't capture.
