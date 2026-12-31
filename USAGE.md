@@ -29,7 +29,7 @@ cd frontend && python3 -m http.server 3000
 
 Schema (constraints and indexes) is created automatically on startup. When upgrading a graph built by an older version, run `POST /admin/backfill-origins` once.
 
-**Auth.** Chat and ingestion are admin-only, protected by `INGESTION_PASSWORD` (HTTP Basic, the username is ignored). Without it set, those endpoints return 503. Guests can browse the graph, stats, history and paper summaries; the UI disables the chat box and ingest forms for them.
+**Auth.** Chat, ingestion and saved chats are admin-only, protected by `INGESTION_PASSWORD`. `POST /auth/login` (HTTP Basic, username ignored) returns a signed token valid for `ADMIN_TOKEN_HOURS` (default 12); send it as `Authorization: Bearer <token>`. HTTP Basic with the password also works on every admin route, for Swagger and curl. After `AUTH_MAX_FAILURES` (5) wrong passwords an IP is locked out for `AUTH_LOCKOUT_SECONDS` (900) with 429. Changing the password invalidates all tokens. Without a password set, admin endpoints return 503. Guests can browse the graph, stats, history and stored paper summaries; generating a new summary (a Gemini call) is admin-only, so guests see the abstract instead.
 
 **Tests.** `python -m pytest -q`
 
@@ -51,7 +51,7 @@ INGESTION_PASSWORD=your-ingestion-password
 
 # CORS — comma-separated allowed origins. Defaults to "*".
 # Credentials are only enabled when explicit (non-wildcard) origins are set.
-CORS_ALLOW_ORIGINS=*
+CORS_ALLOW_ORIGINS=*   # in production set your frontend, e.g. https://your-site.netlify.app
 
 # Ingestion tuning (optional)
 RESEARCH_TOPICS=large language models,retrieval augmented generation,knowledge graphs

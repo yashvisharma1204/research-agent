@@ -1045,7 +1045,9 @@ sup.cite {
 <script>
 // ── UTILS ──
 const fmt  = t => t ? String(t).replace(/([a-z])([A-Z])/g,'$1 $2') : '';
-const esc  = s => String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+const esc  = s => String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+// Only http(s) links are rendered; anything else (javascript:, data:) becomes inert.
+const safeUrl = u => /^https?:\/\//i.test(String(u || '').trim()) ? String(u).trim() : '';
 // Minimal, XSS-safe markdown renderer for chat answers: escape ALL HTML first,
 // then re-introduce only a safe inline subset (**bold**, *italic*, `code`),
 // bullet lists (- / *), and paragraph breaks. The LLM returns markdown like
@@ -1084,7 +1086,8 @@ function sourcesHtml(sources){
   if (!sources || !sources.length) return '';
   const items = sources.map(s => {
     const title = esc(s.title);
-    const link = s.url ? `<a href="${esc(s.url)}" target="_blank" rel="noopener">${title}</a>` : title;
+    const url = safeUrl(s.url);
+    const link = url ? `<a href="${esc(url)}" target="_blank" rel="noopener">${title}</a>` : title;
     return `<li><span class="src-n">${s.n}</span>${link}</li>`;
   }).join('');
   return `<div class="ans-sources"><div class="ans-sources-h">Sources</div><ol>${items}</ol></div>`;
@@ -1239,11 +1242,15 @@ function updateRoleUI() {
   show('ingestLockNote', !isAdmin);
 }
 
-function setRole(admin, pw) {
+// The password is sent once to /auth/login; only the short-lived token it
+// returns is kept (never the password itself).
+function setRole(admin, token, expiresAt) {
   isAdmin = admin;
-  authHeader = admin ? 'Basic ' + btoa('User:' + pw) : null;
+  authHeader = admin ? 'Bearer ' + token : null;
   try {
-    if (admin) sessionStorage.setItem('wb_auth', authHeader); else sessionStorage.removeItem('wb_auth');
+    sessionStorage.removeItem('wb_auth');   // old format held the password
+    if (admin) sessionStorage.setItem('wb_token', JSON.stringify({ token, expiresAt }));
+    else sessionStorage.removeItem('wb_token');
     sessionStorage.setItem('wb_role', admin ? 'admin' : 'guest');
   } catch {}
   updateRoleUI();
@@ -1251,8 +1258,13 @@ function setRole(admin, pw) {
 
 function restoreRole() {
   let saved = null, role = null;
-  try { saved = sessionStorage.getItem('wb_auth'); role = sessionStorage.getItem('wb_role'); } catch {}
-  if (saved) { isAdmin = true; authHeader = saved; }
+  try {
+    sessionStorage.removeItem('wb_auth');
+    saved = JSON.parse(sessionStorage.getItem('wb_token') || 'null');
+    role = sessionStorage.getItem('wb_role');
+  } catch {}
+  if (saved && saved.token && saved.expiresAt * 1000 > Date.now()) { isAdmin = true; authHeader = 'Bearer ' + saved.token; }
+  else if (saved) { try { sessionStorage.removeItem('wb_token'); } catch {} role = null; }
   updateRoleUI();
   if (!role) openLogin();   // first visit this session: ask once
 }
@@ -1280,8 +1292,13 @@ async function login() {
       headers: { 'Authorization': 'Basic ' + btoa('User:' + pw) }
     });
     if (res.status === 401) { errEl.textContent = 'Incorrect password.'; errEl.classList.remove('hidden'); return; }
+    if (res.status === 429) {
+      const d = await res.json().catch(() => ({}));
+      errEl.textContent = d.detail || 'Too many attempts. Try again later.'; errEl.classList.remove('hidden'); return;
+    }
     if (!res.ok) throw new Error(`Status ${res.status}`);
-    setRole(true, pw);
+    const d = await res.json();
+    setRole(true, d.token, d.expires_at);
     closeAuthModal();
   } catch (e) {
     errEl.textContent = e.message || 'Could not reach server.'; errEl.classList.remove('hidden');
@@ -1899,9 +1916,10 @@ async function onNodeClick(e, d) {
   if (d.type === 'Paper') {
     descEl.innerHTML = '<span style="color:var(--accent);font-weight:600;">✨ Generating summary…</span>';
     try {
-      const res = await fetch(BASE()+'/api/paper/summary/'+encodeURIComponent(d.name||d.id));
+      const res = await fetch(BASE()+'/api/paper/summary/'+encodeURIComponent(d.name||d.id),
+        { headers: authHeader ? { 'Authorization': authHeader } : {} });
       const data = await res.json();
-      descEl.textContent = data.summary||data.error||'No summary generated.';
+      descEl.textContent = data.summary || data.abstract || data.detail || 'No summary generated.';
     } catch { descEl.textContent = d.summary||d.abstract||'Error generating summary.'; }
   } else if (d.type === 'Contribution') {
     // The node label is the owning paper's title; show the actual contribution
@@ -1994,7 +2012,7 @@ function renderLinks() {
     return;
   }
   container.innerHTML = savedResearchLinks.map((l, index) => `
-    <a href="${esc(l.url)}" target="_blank" class="link-bento-pill">
+    <a href="${esc(safeUrl(l.url) || '#')}" target="_blank" rel="noopener" class="link-bento-pill">
       <span style="overflow:hidden;text-overflow:ellipsis;">🔗 ${esc(l.title)}</span>
       <button class="link-delete-btn" onclick="event.preventDefault(); event.stopPropagation(); deleteLink(${index})">✕</button>
     </a>
