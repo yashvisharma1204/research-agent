@@ -1164,18 +1164,31 @@ function switchIngestMode(mode) {
 function closeInspector() { document.getElementById('inspectorDrawer').classList.remove('open'); }
 
 // ── HEALTH ──
-async function checkHealth() {
+// /health also wakes the backend: after a long idle period Render restarts
+// the server (~30-60 s) and Neo4j Aura may need resuming (~1-3 min). While the
+// graph database is waking, poll every 10 s for up to 5 minutes.
+let _wakeTimer = null;
+async function checkHealth(attempt = 0) {
   const badge = document.getElementById('statusBadge');
-  badge.textContent = 'Pinging…'; badge.className = 'status-badge';
+  clearTimeout(_wakeTimer);
+  if (attempt === 0) { badge.textContent = 'Pinging…'; badge.className = 'status-badge'; }
+  const slow = setTimeout(() => { if (attempt === 0) badge.textContent = 'Starting server…'; }, 4000);
   try {
     const r = await fetch(BASE() + '/health');
     if (!r.ok) throw new Error();
+    const h = await r.json();
+    if (h.neo4j && h.neo4j !== 'ok') {
+      badge.textContent = h.neo4j === 'down' ? 'Database offline' : 'Waking database…';
+      badge.className = 'status-badge' + (h.neo4j === 'down' ? ' error' : '');
+      if (attempt < 30) _wakeTimer = setTimeout(() => checkHealth(attempt + 1), 10000);
+      return;
+    }
     badge.textContent = 'Connected'; badge.className = 'status-badge connected';
     refreshStats(); loadGraph(); loadIngestionHistory();
     connectGraphStream();
   } catch {
     badge.textContent = 'Unreachable'; badge.className = 'status-badge error';
-  }
+  } finally { clearTimeout(slow); }
 }
 
 async function refreshStats() {

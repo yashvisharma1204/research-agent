@@ -82,6 +82,12 @@ def get_driver() -> Driver:
     driver = GraphDatabase.driver(
         cfg.NEO4J_URI,
         auth=(cfg.NEO4J_USERNAME, cfg.NEO4J_PASSWORD),
+        # Aura drops idle connections server-side. Retire pooled connections
+        # after 5 minutes and test any idle for 30 s+ before reuse, so a stale
+        # socket is replaced instead of failing a request.
+        max_connection_lifetime=300,
+        liveness_check_timeout=30,
+        connection_timeout=10,
     )
     driver.verify_connectivity()
     logger.info("Connected to Neo4j at %s", cfg.NEO4J_URI)

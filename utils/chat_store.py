@@ -27,7 +27,12 @@ def _client():
     # Imported lazily so pymongo is only loaded when logging is configured.
     from pymongo import MongoClient
 
-    kwargs: dict[str, Any] = {"serverSelectionTimeoutMS": 5000, "appname": "research-agent"}
+    kwargs: dict[str, Any] = {
+        "serverSelectionTimeoutMS": 5000,
+        "appname": "research-agent",
+        # Close pooled connections idle for 10 minutes; reopened on demand.
+        "maxIdleTimeMS": 600_000,
+    }
     # Credentials normally live in the URI; MONGODB_USERNAME/PASSWORD are used
     # only when the URI has none.
     if "@" not in cfg.MONGODB_URI and cfg.MONGODB_USERNAME:
@@ -46,6 +51,18 @@ def _messages():
         coll.create_index([("created_at", -1)])
         _indexes_ready = True
     return coll
+
+
+def ping() -> str:
+    """'ok', 'down', or 'off' (not configured). Also warms the connection."""
+    if not enabled():
+        return "off"
+    try:
+        _client().admin.command("ping")
+        return "ok"
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Health: MongoDB unreachable: %s", exc)
+        return "down"
 
 
 def close() -> None:

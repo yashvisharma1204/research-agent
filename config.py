@@ -28,6 +28,12 @@ class Config:
     NEO4J_URI: str = os.getenv("NEO4J_URI", "bolt://localhost:7687")
     NEO4J_USERNAME: str = os.getenv("NEO4J_USERNAME", "neo4j")
     NEO4J_PASSWORD: str = os.getenv("NEO4J_PASSWORD", "password")
+    # Aura API key (console → Account → API keys). Optional: lets the backend
+    # resume an Aura Free instance that paused itself after inactivity.
+    AURA_CLIENT_ID: str = os.getenv("AURA_CLIENT_ID", "")
+    AURA_CLIENT_SECRET: str = os.getenv("AURA_CLIENT_SECRET", "")
+    # Defaults to the id in NEO4J_URI (neo4j+s://<id>.databases.neo4j.io).
+    AURA_INSTANCE_ID: str = os.getenv("AURA_INSTANCE_ID", "")
 
     # MongoDB Atlas: permanent chat message log. Leave MONGODB_URI empty to
     # disable logging; the app then works exactly as before.
