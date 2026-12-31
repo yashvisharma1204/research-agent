@@ -30,6 +30,7 @@ from api.graph_events import hub
 
 from config import cfg
 from graph.merger import KGMerger, STUB_PREDICATE, extract_arxiv_id
+from graph import aura
 from graph.neo4j_client import get_driver
 from ingestion.extractors import ExtractionError, extract_triples, extract_triples_and_results, extract_triples_results_contributions
 from ingestion.fetchers import fetch_foundational
@@ -99,21 +100,55 @@ synthesiser: Synthesiser | None = None
 merger: KGMerger | None = None
 
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
+def _init_agent() -> None:
+    """Connect to Neo4j and build the agent. Raises if Neo4j is unreachable."""
     global retriever, synthesiser, merger
     driver = get_driver()
     retriever = Retriever(driver)
     synthesiser = Synthesiser()
     merger = KGMerger(driver)
+
+
+_init_lock = asyncio.Lock()
+
+
+async def ensure_agent() -> None:
+    """Dependency for routes that need the graph. After a long idle period
+    Neo4j may be unreachable at startup (Aura Free pauses itself), so the
+    agent is built lazily here; a paused Aura instance is resumed."""
+    if retriever and synthesiser and merger:
+        return
+    async with _init_lock:
+        if retriever and synthesiser and merger:
+            return
+        try:
+            await asyncio.to_thread(_init_agent)
+            logger.info("Neo4j connected; agent ready")
+        except Exception as exc:  # noqa: BLE001
+            state = await asyncio.to_thread(aura.wake)
+            logger.warning("Neo4j unavailable (%s, aura=%s): %s", type(exc).__name__, state, exc)
+            detail = ("The database is waking up after being idle. Try again in a minute or two."
+                      if state in ("resuming", "paused") else "Graph database unavailable.")
+            raise HTTPException(503, detail)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
     # Capture the running loop so the (sync) ingestion path can broadcast live
     # graph deltas to WebSocket clients via hub.publish_threadsafe().
     hub.bind_loop(asyncio.get_running_loop())
+    try:
+        await ensure_agent()
+    except HTTPException as exc:
+        # Start anyway: /health reports the state and requests retry the
+        # connection, so a paused database never crash-loops the server.
+        logger.warning("Starting without Neo4j: %s", exc.detail)
     logger.info("Research agent ready (chat log: %s)",
                 "MongoDB" if chat_store.enabled() else "off")
     yield
     chat_store.close()
-    driver.close()
+    if get_driver.cache_info().currsize:
+        get_driver().close()
     # Clear the cached driver so a subsequent startup (e.g. --reload) creates a
     # fresh, open driver instead of returning this now-closed instance.
     get_driver.cache_clear()
@@ -359,9 +394,30 @@ def generate_paper_summary(paper_title: str, text: str, relations: list) -> str:
 
 # ── Endpoints ─────────────────────────────────────────────────────────────────
 
+def _check_neo4j() -> str:
+    try:
+        get_driver().verify_connectivity()
+        return "ok"
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Health: Neo4j unreachable: %s", exc)
+        state = aura.wake()   # resumes a paused Aura instance (if keys are set)
+        return state if state in ("resuming", "paused") else "down"
+
+
 @app.get("/health")
 async def health():
-    return {"status": "ok"}
+    """Liveness plus database state. The frontend calls this on page load, so
+    it also wakes things up: reconnects Neo4j (resuming a paused Aura
+    instance) and opens the Atlas connection. Always 200 while the API is up."""
+    neo4j_state, mongo_state = await asyncio.gather(
+        asyncio.to_thread(_check_neo4j), asyncio.to_thread(chat_store.ping)
+    )
+    if neo4j_state == "ok" and not (retriever and merger):
+        try:
+            await ensure_agent()
+        except HTTPException:
+            neo4j_state = "down"
+    return {"status": "ok", "neo4j": neo4j_state, "mongo": mongo_state}
 
 
 @app.post("/auth/login")
@@ -429,13 +485,10 @@ def _source_links(titles: list[str], answer: str = "") -> list[dict]:
 _CONV_ID_RE = re.compile(r"[A-Za-z0-9_-]{8,64}")
 
 
-@app.post("/query", response_model=QueryResponse, dependencies=[Depends(verify_ingestion_password)])
+@app.post("/query", response_model=QueryResponse, dependencies=[Depends(verify_ingestion_password), Depends(ensure_agent)])
 async def query(req: QueryRequest, background_tasks: BackgroundTasks,
                 role: str = Depends(get_role)):
     # Chat is admin-only: every question costs several Gemini calls.
-    if not retriever or not synthesiser:
-        raise HTTPException(503, "Agent not initialised")
-
     started = time.monotonic()
     # Client-supplied ids are kept only if they look like ours (hex/uuid-ish).
     supplied = (req.conversation_id or "").strip()
@@ -526,18 +579,14 @@ def get_chat(conversation_id: str):
     return {"conversation_id": conversation_id, "messages": messages}
 
 
-@app.post("/admin/backfill-origins", dependencies=[Depends(verify_ingestion_password)])
+@app.post("/admin/backfill-origins", dependencies=[Depends(verify_ingestion_password), Depends(ensure_agent)])
 async def backfill_origins():
     """Derive INTRODUCES edges and arxiv_id for papers ingested before they existed."""
-    if not merger:
-        raise HTTPException(503, "Agent not initialised")
     return merger.backfill_origins()
 
 
-@app.post("/ingest/arxiv", response_model=IngestResponse, dependencies=[Depends(verify_ingestion_password)])
+@app.post("/ingest/arxiv", response_model=IngestResponse, dependencies=[Depends(verify_ingestion_password), Depends(ensure_agent)])
 async def ingest_arxiv_endpoint(req: IngestURLRequest, background_tasks: BackgroundTasks):
-    if not merger or not retriever:
-        raise HTTPException(503, "Agent not initialised")
 
     docs = fetch_foundational(req.arxiv_query, max_results=req.max_results)
     total_triples = 0
@@ -613,10 +662,8 @@ async def ingest_arxiv_endpoint(req: IngestURLRequest, background_tasks: Backgro
     )
 
 
-@app.post("/ingest/text", response_model=IngestResponse, dependencies=[Depends(verify_ingestion_password)])
+@app.post("/ingest/text", response_model=IngestResponse, dependencies=[Depends(verify_ingestion_password), Depends(ensure_agent)])
 async def ingest_text_endpoint(req: IngestTextRequest):
-    if not merger or not retriever:
-        raise HTTPException(503, "Agent not initialised")
 
     doc_id = req.doc_id or req.title
 
@@ -655,7 +702,7 @@ async def ingest_text_endpoint(req: IngestTextRequest):
     return IngestResponse(documents_processed=1, triples_extracted=len(triples), failed=failed)
 
 
-@app.post("/ingest/pdf", response_model=IngestResponse, dependencies=[Depends(verify_ingestion_password)])
+@app.post("/ingest/pdf", response_model=IngestResponse, dependencies=[Depends(verify_ingestion_password), Depends(ensure_agent)])
 async def ingest_pdf_endpoint(
     file: UploadFile = File(...),
     title: str = Form(""),
@@ -669,8 +716,6 @@ async def ingest_pdf_endpoint(
     KG merge, chunk vector indexing, live WS delta). Protected by the ingestion
     password like the other /ingest/* routes.
     """
-    if not merger or not retriever:
-        raise HTTPException(503, "Agent not initialised")
 
     filename = file.filename or "uploaded.pdf"
     if not filename.lower().endswith(".pdf") and (file.content_type or "") != "application/pdf":
@@ -730,10 +775,8 @@ async def ingest_pdf_endpoint(
     return IngestResponse(documents_processed=1, triples_extracted=len(triples), failed=failed)
 
 
-@app.get("/stats", response_model=StatsResponse)
+@app.get("/stats", response_model=StatsResponse, dependencies=[Depends(ensure_agent)])
 async def stats():
-    if not merger or not retriever:
-        raise HTTPException(503, "Agent not initialised")
 
     graph_stats = merger.get_stats()
     return StatsResponse(
@@ -822,15 +865,13 @@ async def get_ingestion_history():
         logger.error("Failed to fetch ingestion history: %s", exc)
         return {"history": []}
 
-@app.get("/graph", response_model=GraphResponse)
+@app.get("/graph", response_model=GraphResponse, dependencies=[Depends(ensure_agent)])
 async def get_graph(limit: int = 120, include_stubs: bool = False):
     """Returns graph nodes and edges for visualizer UI.
 
     Citation stubs (title-only papers from reference lists, with their CITES
     edges) are hidden unless include_stubs=true; otherwise a single paper's
     reference list would bury its extracted concepts."""
-    if not merger:
-        raise HTTPException(503, "Agent not initialised")
 
     # 1) Extracted semantic triples (generic :RELATION edges).
     #    A :Contribution node's `name` is an internal id (prefixed with the
