@@ -1,39 +1,77 @@
 """
 Lightweight embedder using ONNX — no torch required.
 Uses the same all-MiniLM-L6-v2 model via HuggingFace tokenizers + onnxruntime.
+
+Tuned for small instances (e.g. Render free tier, 512 MB):
+  * tokenizer loaded with the `tokenizers` library directly (no `transformers`
+    import, which pulls in a large module tree);
+  * onnxruntime memory arena and pattern caching off, one thread, so memory
+    is released after each call instead of being held at the peak;
+  * texts encoded in small batches, since attention activations grow with
+    batch x sequence^2.
 """
 from __future__ import annotations
+
+import os
 import threading
+
 import numpy as np
+
+_MODEL_ID = "sentence-transformers/all-MiniLM-L6-v2"
+_MAX_TOKENS = 256
+_BATCH = int(os.getenv("EMBED_BATCH_SIZE", "8"))
 
 _session = None
 _tokenizer = None
+_input_names: set[str] = set()
 _lock = threading.Lock()
 
+
 def _load():
-    global _session, _tokenizer
+    global _session, _tokenizer, _input_names
     if _session is not None:
         return
     with _lock:
         if _session is None:
-            from transformers import AutoTokenizer
             import onnxruntime as ort
             from huggingface_hub import hf_hub_download
+            from tokenizers import Tokenizer
 
-            model_id = "sentence-transformers/all-MiniLM-L6-v2"
-            _tokenizer = AutoTokenizer.from_pretrained(model_id)
-            onnx_path = hf_hub_download(model_id, filename="onnx/model.onnx")
-            _session = ort.InferenceSession(onnx_path)
+            tok = Tokenizer.from_file(hf_hub_download(_MODEL_ID, filename="tokenizer.json"))
+            tok.enable_truncation(max_length=_MAX_TOKENS)
+            tok.enable_padding()
+            _tokenizer = tok
+
+            opts = ort.SessionOptions()
+            opts.enable_cpu_mem_arena = False
+            opts.enable_mem_pattern = False
+            opts.intra_op_num_threads = 1
+            opts.inter_op_num_threads = 1
+            onnx_path = hf_hub_download(_MODEL_ID, filename="onnx/model.onnx")
+            _session = ort.InferenceSession(onnx_path, sess_options=opts, providers=["CPUExecutionProvider"])
+            _input_names = {i.name for i in _session.get_inputs()}
+
+
+def _encode_batch(texts: list[str]) -> np.ndarray:
+    enc = _tokenizer.encode_batch(texts)
+    ids = np.array([e.ids for e in enc], dtype=np.int64)
+    mask = np.array([e.attention_mask for e in enc], dtype=np.int64)
+    feeds = {"input_ids": ids, "attention_mask": mask}
+    if "token_type_ids" in _input_names:
+        feeds["token_type_ids"] = np.array([e.type_ids for e in enc], dtype=np.int64)
+    tokens = _session.run(None, feeds)[0]  # (batch, seq, 384)
+    # Mean over real tokens only (padding excluded), as sentence-transformers
+    # does. Without the mask a text's vector depended on what it was batched with.
+    m = mask[..., None].astype(np.float32)
+    return (tokens * m).sum(axis=1) / np.maximum(m.sum(axis=1), 1e-9)
+
 
 def encode(texts: list[str], normalize: bool = True) -> np.ndarray:
     _load()
-    inputs = _tokenizer(
-        texts, padding=True, truncation=True,
-        max_length=256, return_tensors="np"
-    )
-    outputs = _session.run(None, dict(inputs))
-    # Mean pool token embeddings
-    embeddings = outputs[0].mean(axis=1)
+    if not texts:
+        return np.zeros((0, 384), dtype="float32")
+    parts = [_encode_batch(texts[i:i + _BATCH]) for i in range(0, len(texts), _BATCH)]
+    embeddings = np.vstack(parts)
     if normalize:
         norms = np.linalg.norm(embeddings, axis=1, keepdims=True)
         embeddings = embeddings / np.maximum(norms, 1e-9)
