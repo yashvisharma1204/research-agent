@@ -26,6 +26,8 @@ from google.genai import types
 
 import fitz  # PyMuPDF — PDF text extraction
 
+from api import auth
+from api.auth import get_role, verify_ingestion_password
 from api.graph_events import hub
 
 from config import cfg
@@ -41,57 +43,11 @@ from utils.gemini import get_client, generate_content as _gen
 from utils import chat_store
 import os
 import re
-import secrets
 import time
 import uuid
-from fastapi.security import HTTPBasic, HTTPBasicCredentials
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
-
-security = HTTPBasic()
-
-def verify_ingestion_password(credentials: HTTPBasicCredentials = Depends(security)):
-    expected_password = os.getenv("INGESTION_PASSWORD")
-
-    # Fail closed: if no password is configured, ingestion is disabled rather
-    # than protected by a well-known hardcoded fallback secret.
-    if not expected_password:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Ingestion is disabled: INGESTION_PASSWORD is not configured.",
-        )
-
-    expected_password_bytes = expected_password.strip('"').encode("utf8")
-    supplied_password_bytes = (credentials.password or "").encode("utf8")
-
-    # Password-only auth: the HTTP Basic username field is ignored; only the
-    # password is validated, using a constant-time comparison.
-    if not secrets.compare_digest(supplied_password_bytes, expected_password_bytes):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Access restricted. Invalid ingestion password.",
-            headers={"WWW-Authenticate": "Basic"},
-        )
-    return credentials.username
-
-
-# ── Role detection (admin / guest) ────────────────────────────────────────────
-# auto_error=False so a missing Authorization header yields None instead of a
-# 401 — guests are allowed to call endpoints that use get_role().
-optional_security = HTTPBasic(auto_error=False)
-
-
-def _password_ok(supplied: str | None) -> bool:
-    expected = os.getenv("INGESTION_PASSWORD")
-    if not expected or not supplied:
-        return False
-    return secrets.compare_digest(supplied.encode("utf8"), expected.strip('"').encode("utf8"))
-
-
-def get_role(credentials: HTTPBasicCredentials | None = Depends(optional_security)) -> str:
-    """'admin' for a correct password, else 'guest'. Never raises."""
-    return "admin" if credentials and _password_ok(credentials.password) else "guest"
 
 # ── App state ─────────────────────────────────────────────────────────────────
 
@@ -422,14 +378,16 @@ async def health():
 
 @app.post("/auth/login")
 async def login(role: str = Depends(get_role)):
-    """Verify the admin password without triggering any ingestion.
+    """Exchange the admin password (HTTP Basic) for a short-lived token.
 
-    200 -> {"role": "admin"}; 401 otherwise. Deliberately no WWW-Authenticate
-    header, so the browser doesn't pop its native login dialog over the modal.
+    200 -> {"role": "admin", "token", "expires_at"}; 401 for a wrong password;
+    429 after repeated failures from one IP. No WWW-Authenticate header, so the
+    browser doesn't pop its native login dialog over the modal.
     """
     if role != "admin":
         raise HTTPException(status_code=401, detail="Incorrect password.")
-    return {"role": "admin"}
+    token, expires_at = auth.issue_token()
+    return {"role": "admin", "token": token, "expires_at": expires_at}
 
 
 @app.websocket("/ws/graph")
@@ -791,8 +749,9 @@ async def stats():
 
 
 @app.get("/api/paper/summary/{paper_title}")
-async def get_paper_summary(paper_title: str):
-    """Fetches or generates a stored summary, saving it to Neo4j on the first request."""
+async def get_paper_summary(paper_title: str, role: str = Depends(get_role)):
+    """Returns the stored summary. Generating a missing one costs a Gemini call,
+    so only admins trigger it; guests get the abstract instead."""
     cypher_fetch = """
     MATCH (p:Entity {name: $title})
     OPTIONAL MATCH (p)-[r]->(o:Entity)
@@ -803,7 +762,8 @@ async def get_paper_summary(paper_title: str):
         with get_driver().session() as session:
             record = session.run(cypher_fetch, title=paper_title).single()
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Database query error: {str(e)}")
+        logger.error("Summary lookup failed: %s", e)
+        raise HTTPException(status_code=500, detail="Database query failed.")
         
     if not record or not record.get("text"):
         raise HTTPException(status_code=404, detail="Paper text or abstract not found in graph storage.")
@@ -819,6 +779,14 @@ async def get_paper_summary(paper_title: str):
             "source_text_snippet": paper_text[:400] + "..."
         }
     
+    if role != "admin":
+        return {
+            "title": paper_title,
+            "summary": None,
+            "abstract": paper_text[:1500],
+            "source_text_snippet": paper_text[:400] + "...",
+        }
+
     # Otherwise, generate it via Gemini
     relations = record["relations"]
     try:
@@ -833,7 +801,8 @@ async def get_paper_summary(paper_title: str):
             session.run(cypher_save, title=paper_title, summary=summary)
             
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Summary generation error: {str(e)}")
+        logger.error("Summary generation failed: %s", e)
+        raise HTTPException(status_code=500, detail="Summary generation failed.")
     
     return {
         "title": paper_title,
