@@ -25,7 +25,7 @@ Ask it a question and it finds the right starting point in that graph, follows t
 
 The graph grows with every paper you add, and you can watch it grow live in the browser.
 
-<img width="2972" height="1512" alt="image" src="https://github.com/user-attachments/assets/882532e9-0c7d-4d56-a992-e5d8d5a5e4b5" />
+<img width="3024" height="1720" alt="image" src="https://github.com/user-attachments/assets/033cc31d-ff21-4123-8ffe-1992b5cb3676" />
 
 
 ## Why a graph and not just vector search
