@@ -1,6 +1,6 @@
 <div align="center">
 
-# Self-Evolving Research Agent
+# Research Agent
 
 **A research assistant that reads papers, builds a knowledge graph from them, and answers questions by walking that graph.**
 
