@@ -1294,6 +1294,10 @@ async function runIngestion(endpoint, payload, onDone) {
     const body = await res.json().catch(() => ({}));
     onDone?.();
     finishIngestOverlay();
+    if (body.documents_processed === 0) {
+      alert('No matching paper found. Try the exact title (in quotes) or the arXiv ID, e.g. 1706.03762.');
+      return;
+    }
     const failed = body.failed || [];
     if (failed.length) {
       const names = failed.map(f => '• ' + f.title).join('\n');

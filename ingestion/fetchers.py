@@ -219,10 +219,51 @@ def _title_similarity(query: str, title: str) -> float:
     return overlap / union if union else 0.0
 
 
+def _title_match(query: str, title: str) -> tuple[bool, bool, float]:
+    """Return (accepted, exact, score) for a candidate title.
+
+    Comparison ignores case and punctuation. A candidate is accepted when it is
+    the same title, or a close one: word overlap (Jaccard) >= 0.8, or every
+    query word appears in the title and they share at least half their words
+    (covers a slightly shortened title). Loose overlaps are rejected so a
+    near-miss is never ingested in place of the paper asked for.
+    """
+    q, t = _normalize_text(query), _normalize_text(title)
+    if not q or not t:
+        return False, False, 0.0
+    if q == t:
+        return True, True, 1.0
+    score = _title_similarity(query, title)
+    q_tokens, t_tokens = set(q.split()), set(t.split())
+    covered = len(q_tokens) >= 3 and q_tokens <= t_tokens and score >= 0.5
+    return (score >= 0.8 or covered), False, score
+
+
+def _pick_title_matches(query: str, docs: list[dict], max_results: int) -> list[dict]:
+    """Keep accepted matches only. If any candidate is the exact title, return
+    only exact ones (so "Attention Is All You Need" doesn't also ingest
+    "Attention Is All You Need In Speech Separation"). Otherwise order by match
+    score, then citations."""
+    scored = []
+    for d in docs:
+        ok, exact, score = _title_match(query, d.get("title", ""))
+        if ok:
+            scored.append((exact, score, d.get("citations") or 0, d))
+    if any(exact for exact, *_ in scored):
+        scored = [x for x in scored if x[0]]
+    scored.sort(key=lambda x: (x[1], x[2]), reverse=True)
+    return [x[3] for x in scored[:max_results]]
+
+
 def _looks_like_paper_title(query: str) -> bool:
     text = (query or "").strip()
     if len(text.split()) < 2:
         return False
+    # Three or more words: always worth an exact-title lookup. Capitalisation
+    # is not a signal ("attention is all you need" is a title too); the
+    # lookup itself only accepts close matches.
+    if len(text.split()) >= 3:
+        return True
     if any(ch in text for ch in ['"', '(', ')', ':', '-']):
         return True
     if re.search(r"[A-Z]", text):
@@ -244,7 +285,7 @@ def fetch_by_title(title: str, max_results: int = 5) -> list[dict]:
     # Semantic Scholar title search
     params = {
         "query": f'"{query}"',
-        "limit": max_results,
+        "limit": max(10, max_results),
         "fields": "title,abstract,authors,year,publicationDate,citationCount,externalIds,venue,openAccessPdf,references.title",
     }
     try:
@@ -255,9 +296,6 @@ def fetch_by_title(title: str, max_results: int = 5) -> list[dict]:
 
     for paper in data.get("data", []):
         paper_title = paper.get("title", "")
-        similarity = _title_similarity(query, paper_title)
-        if similarity < 0.35 and not _normalize_text(query) in _normalize_text(paper_title):
-            continue
         results.append(_doc(
             doc_id=paper.get("paperId", ""),
             title=paper_title,
@@ -278,9 +316,9 @@ def fetch_by_title(title: str, max_results: int = 5) -> list[dict]:
             pdf_url=(paper.get("openAccessPdf") or {}).get("url", "") or "",
         ))
 
+    results = _pick_title_matches(query, results, max_results)
     if results:
-        results.sort(key=lambda x: (-(x.get("citations") or 0), x.get("title", "")))
-        return results[:max_results]
+        return results
 
     # Fallback: arXiv title search
     try:
@@ -297,9 +335,9 @@ def fetch_by_title(title: str, max_results: int = 5) -> list[dict]:
                 url=r.entry_id,
                 published_date=r.published.isoformat() if r.published else "",
             ))
+        arxiv_results = _pick_title_matches(query, arxiv_results, max_results)
         if arxiv_results:
-            arxiv_results.sort(key=lambda x: x.get("title", ""))
-            return arxiv_results[:max_results]
+            return arxiv_results
     except Exception as exc:
         logger.warning("arXiv title lookup failed: %s", exc)
 
@@ -322,9 +360,10 @@ def fetch_by_citations(topic: str, max_results: int = 10) -> list[dict]:
     try:
         data = _s2_search(params)
     except Exception as exc:
-        logger.warning("Semantic Scholar failed: %s — falling back to arXiv", exc)
-        time.sleep(5)  # brief pause before fallback
-        return fetch_arxiv(topic, max_results)
+        # No arXiv fallback here: fetch_foundational decides whether a keyword
+        # search is acceptable for this query.
+        logger.warning("Semantic Scholar topic search failed: %s", exc)
+        return []
 
     results = []
     for paper in data.get("data", []):
@@ -467,6 +506,14 @@ def _is_exact_paper_query(query: str) -> bool:
 
 
 def fetch_foundational(topic: str, max_results: int = 10) -> list[dict]:
+    """Resolve an ingest query to papers.
+
+    Order: arXiv ID -> exact/close title -> curated list for known concepts ->
+    Semantic Scholar topic search (citation-ranked) -> arXiv keyword search.
+    The last step is skipped for title-like queries: an arXiv keyword hit for
+    a title that didn't match is usually an unrelated paper, so returning
+    nothing is better than ingesting it. Only reliable results are cached.
+    """
     cache_key = f"{(topic or '').strip().lower()}:{max_results}"
     if cache_key in _cache:
         logger.info("Cache hit for '%s'", topic)
@@ -476,9 +523,17 @@ def fetch_foundational(topic: str, max_results: int = 10) -> list[dict]:
     topic_clean = original_topic.lower().strip()
     results: list[dict] = []
 
-    # 1. Title-first routing: explicit identifiers (quoted / arXiv ID) and
-    #    queries that look like a concrete paper title resolve via title lookup.
-    if _is_exact_paper_query(original_topic) or _looks_like_paper_title(original_topic):
+    # 0. Bare arXiv ID -> fetch exactly that paper.
+    arxiv_id = re.match(r'^(?:arxiv:)?(\d{4}\.\d{4,5})(v\d+)?$', topic_clean)
+    if arxiv_id:
+        results = fetch_by_arxiv_ids([arxiv_id.group(1)])
+        if results:
+            _cache[cache_key] = results
+        return results
+
+    # 1. Title-first routing for quoted queries and anything title-like.
+    title_like = _is_exact_paper_query(original_topic) or _looks_like_paper_title(original_topic)
+    if title_like:
         clean_title = original_topic.strip('"')
         logger.info("Treating '%s' as a paper title or ID", clean_title)
         results = fetch_by_title(clean_title, max_results)
@@ -498,11 +553,16 @@ def fetch_foundational(topic: str, max_results: int = 10) -> list[dict]:
             results = fetch_by_arxiv_ids(FOUNDATIONAL_PAPERS[key])
             break
 
+    # 3. Citation-ranked topic search.
     if not results:
         results = fetch_by_citations(topic_clean, max_results)
 
-    if not results:
-        results = fetch_arxiv(topic_clean, max_results)
+    if results:
+        _cache[cache_key] = results
+        return results
 
-    _cache[cache_key] = results
-    return results
+    # 4. arXiv keyword search: topics only, never cached.
+    if _is_exact_paper_query(original_topic) or len(original_topic.split()) >= 3:
+        logger.warning("No paper matched '%s' closely; not falling back to keyword search", original_topic)
+        return []
+    return fetch_arxiv(topic_clean, max_results)
