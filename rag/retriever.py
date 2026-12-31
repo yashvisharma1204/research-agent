@@ -97,6 +97,25 @@ def _year_of(published_date, year) -> int | None:
     return None
 
 
+def _is_acronym_of(name: str, term: str) -> bool:
+    """True when *name* is "Long Form (TERM)" and TERM abbreviates the long
+    form: "Low-Rank Adaptation (LoRA)" yes, "GPT-2 M (LoRA)" no.
+    The capital letters of the abbreviation must equal the initials of the
+    words before the bracket (words split on spaces and hyphens)."""
+    m = re.match(r"^(.*?)\s*\(([^()]+)\)\s*$", name or "")
+    if not m or m.group(2).strip().lower() != (term or "").strip().lower():
+        return False
+    caps = "".join(ch for ch in m.group(2) if ch.isupper()).lower()
+    initials = "".join(w[0] for w in re.split(r"[\s\-]+", m.group(1)) if w).lower()
+    return len(caps) >= 2 and caps == initials
+
+
+def _matches_by_id(row: dict, arxiv_id: str) -> bool:
+    return bool(arxiv_id) and row.get("arxiv_id") == arxiv_id or bool(
+        arxiv_id and arxiv_id in (row.get("url") or "")
+    )
+
+
 def _norm_query(text: str) -> str:
     return re.sub(r"\s+", " ", (text or "").strip().strip("\"'`\u201c\u201d\u2018\u2019 .?!")).lower()
 
@@ -110,6 +129,7 @@ WITH n, o ORDER BY coalesce(toInteger(left(o.published_date, 4)), toInteger(o.ye
 WITH n, collect(o)[0] AS o
 RETURN n.name AS name, n.type AS type, n.citations AS citations,
        """ + STUB_PREDICATE.format(v="n") + """ AS stub,
+       n.arxiv_id AS arxiv_id, n.url AS url,
        n.mention_count AS mentions, n.published_date AS pd, n.year AS year,
        o.name AS o_name, o.type AS o_type, o.citations AS o_citations,
        o.mention_count AS o_mentions, o.published_date AS o_pd, o.year AS o_year
@@ -263,6 +283,11 @@ class GraphRetriever:
         except Exception as exc:
             logger.warning("Exact lookup failed: %s", exc)
             return []
+        rows = [
+            r for r in rows
+            if r["name"].lower() in names or _matches_by_id(r, arxiv_id)
+            or any(_is_acronym_of(r["name"], x) for x in names)
+        ]
         return self._rows_to_candidates(rows, exact=True)
 
     def find_fuzzy(self, seeds: list[str]) -> list[SeedCandidate]:
@@ -343,9 +368,11 @@ class GraphRetriever:
         UNWIND relationships(path) AS rel
         WITH startNode(rel) AS s_node, endNode(rel) AS t_node, rel
         RETURN DISTINCT 
-            s_node.name AS subject, 
+            CASE WHEN s_node.type = 'Contribution' AND s_node.statement IS NOT NULL
+                 THEN 'Contribution: ' + s_node.statement ELSE s_node.name END AS subject,
             coalesce(rel.type, 'related_to') AS predicate,
-            t_node.name AS obj,
+            CASE WHEN t_node.type = 'Contribution' AND t_node.statement IS NOT NULL
+                 THEN 'Contribution: ' + t_node.statement ELSE t_node.name END AS obj,
             coalesce(rel.confidence, 1.0) AS confidence,
             coalesce(rel.mention_count, 1) AS mention_count
         """
@@ -472,11 +499,18 @@ class Retriever:
             if not entity_names and route in ("cypher", "hybrid"):
                 entity_names = self.graph.fulltext_entity_search(query)
 
-            if route in ("cypher", "hybrid") and entity_names:
+            # Look the entities up in the graph whatever the route. The router
+            # only sees the wording ("how does X work?" reads as conceptual),
+            # not whether X is in the graph; if it is, its relations are the
+            # best context we have, so a "vector" route is upgraded to hybrid.
+            if entity_names:
                 ranked = self.graph.find_exact(query, entity_names)
                 exact_hit = bool(ranked)
                 if not exact_hit:
                     ranked = self.graph.find_fuzzy(entity_names)
+                if ranked and route == "vector":
+                    logger.info("Query names graph entities %s; upgrading route vector -> hybrid", entity_names)
+                    route = "hybrid"
 
         ranked = self.graph.rank_seeds(ranked)
 
@@ -509,10 +543,13 @@ class Retriever:
             logger.info("Cypher returned 0 triples, falling back to hybrid vector search")
             route = "hybrid"
 
-        # Vector search runs only when no exact match anchored the query, or
-        # when the exact match produced nothing from the graph.
+        # Exact matches decide where the graph traversal starts; they don't
+        # replace passages. Hybrid/vector routes always add passage search
+        # ("how does X work?" is answered by the paper's text, not its triples).
+        # A pure exact-title query (route "cypher") only falls back to
+        # passages when the graph returned nothing.
         vector_results: list[VectorResult] = []
-        if route in ("vector", "hybrid") and (not exact_hit or not graph_triples):
+        if route in ("vector", "hybrid"):
             vector_results = self.graph.vector_search(query, k=cfg.VECTOR_TOP_K)
 
         paper_abstracts = []

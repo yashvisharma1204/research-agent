@@ -53,3 +53,11 @@ def test_stub_papers_only_used_on_exact_match():
     assert [c.key for c in GraphRetriever._rows_to_candidates(None, rows, exact=True)] == [
         "Attention is All you Need"
     ]
+
+
+def test_acronym_match():
+    from rag.retriever import _is_acronym_of
+    assert _is_acronym_of("Low-Rank Adaptation (LoRA)", "lora")
+    assert not _is_acronym_of("GPT-2 M (LoRA)", "lora")
+    assert not _is_acronym_of("RoBbase (LoRA)", "lora")
+    assert _is_acronym_of("Retrieval-Augmented Generation (RAG)", "rag")

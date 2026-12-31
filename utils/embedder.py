@@ -7,8 +7,11 @@ Tuned for small instances (e.g. Render free tier, 512 MB):
     import, which pulls in a large module tree);
   * onnxruntime memory arena and pattern caching off, one thread, so memory
     is released after each call instead of being held at the peak;
-  * texts encoded in small batches, since attention activations grow with
-    batch x sequence^2.
+  * one text per call, padded to a fixed 256 tokens. onnxruntime keeps
+    allocations for every distinct input shape it sees, so variable batch
+    sizes / lengths made memory climb by ~180 MB while embedding one paper's
+    chunks. A single fixed shape keeps it flat (measured +0.4 MB for 79
+    chunks). Padding is masked out of the pooling, so vectors are unchanged.
 """
 from __future__ import annotations
 
@@ -19,7 +22,8 @@ import numpy as np
 
 _MODEL_ID = "sentence-transformers/all-MiniLM-L6-v2"
 _MAX_TOKENS = 256
-_BATCH = int(os.getenv("EMBED_BATCH_SIZE", "8"))
+_BATCH = int(os.getenv("EMBED_BATCH_SIZE", "1"))
+_FIXED_PADDING = os.getenv("EMBED_FIXED_PADDING", "true").lower() == "true"
 
 _session = None
 _tokenizer = None
@@ -39,7 +43,7 @@ def _load():
 
             tok = Tokenizer.from_file(hf_hub_download(_MODEL_ID, filename="tokenizer.json"))
             tok.enable_truncation(max_length=_MAX_TOKENS)
-            tok.enable_padding()
+            tok.enable_padding(length=_MAX_TOKENS if _FIXED_PADDING else None)
             _tokenizer = tok
 
             opts = ort.SessionOptions()
