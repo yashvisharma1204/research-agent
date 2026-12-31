@@ -2,12 +2,17 @@
 # The frontend is a single HTML file, so there is no build step.
 
 [build]
-  publish = "frontend"
+  # Run Netlify from frontend/. Netlify installs dependencies for whatever it
+  # finds in the base directory; at the repo root it saw the backend's
+  # requirements.txt and tried to pip-install the whole backend.
+  base = "frontend"
+  # Relative to base: publish frontend/ itself.
+  publish = "."
   command = ""
   # Skip the deploy when a push doesn't touch the frontend (backend-only
-  # commits still deploy to Render, but don't use Netlify build minutes).
-  # Exit code 0 = skip, 1 = deploy.
-  ignore = "git diff --quiet $CACHED_COMMIT_REF $COMMIT_REF -- frontend/ netlify.toml"
+  # commits still deploy to Render). Runs inside frontend/, so "." is the
+  # frontend folder. Exit code 0 = skip, 1 = deploy.
+  ignore = "git diff --quiet $CACHED_COMMIT_REF $COMMIT_REF -- . ../netlify.toml"
 
 [[headers]]
   for = "/*"
