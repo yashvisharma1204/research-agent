@@ -606,11 +606,17 @@ class Retriever:
         ]
 
         # Replace any prior chunks for this doc, then recreate — keeps re-ingest idempotent.
+        # Delete and create in separate statements. Combined as
+        # "OPTIONAL MATCH old ... DETACH DELETE old WITH e UNWIND ...", the
+        # query keeps one row per OLD chunk, so every new chunk was created
+        # once per old chunk and re-ingesting hit the Chunk.id constraint.
+        delete_cypher = """
+        MATCH (c:Chunk)
+        WHERE c.doc_id = $name OR (c)-[:FROM_DOC]->(:Entity {name: $name})
+        DETACH DELETE c
+        """
         write_cypher = """
         MATCH (e:Entity {name: $name})
-        OPTIONAL MATCH (e)<-[:FROM_DOC]-(old:Chunk)
-        DETACH DELETE old
-        WITH e
         UNWIND $chunks AS chunk
         CREATE (c:Chunk {
             id: chunk.id,
@@ -623,6 +629,7 @@ class Retriever:
         RETURN count(c) AS created
         """
         with self.driver.session() as s:
+            s.run(delete_cypher, name=doc_id).consume()
             result = s.run(write_cypher, name=doc_id, chunks=chunk_rows).single()
             created = result["created"] if result else 0
         logger.info("Indexed %d chunk(s) for node: %s", created, doc_id)

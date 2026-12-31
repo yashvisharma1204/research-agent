@@ -173,6 +173,78 @@ FOUNDATIONAL_PAPERS: dict[str, list[str]] = {
 
 # ── Fetch by exact arXiv IDs ──────────────────────────────────────────────────
 
+# ── OpenAlex (citation-ranked, no API key) ────────────────────────────────────
+
+_OPENALEX_URL = "https://api.openalex.org/works"
+_OPENALEX_ARXIV_RE = re.compile(r"arxiv[./:](?:abs/)?(\d{4}\.\d{4,5})", re.IGNORECASE)
+
+
+def _openalex_abstract(inverted: dict | None) -> str:
+    """OpenAlex stores abstracts as {word: [positions]}; rebuild the text."""
+    if not inverted:
+        return ""
+    words = sorted((pos, w) for w, positions in inverted.items() for pos in positions)
+    return " ".join(w for _, w in words)
+
+
+def _openalex_doc(work: dict) -> dict:
+    ids = work.get("ids") or {}
+    arxiv_id = ""
+    for val in (ids.get("arxiv", ""), ids.get("doi", ""), work.get("doi", "")):
+        m = _OPENALEX_ARXIV_RE.search(val or "")
+        if m:
+            arxiv_id = m.group(1)
+            break
+    oa = work.get("best_oa_location") or {}
+    return _doc(
+        doc_id=work.get("id", ""),
+        title=work.get("display_name") or work.get("title") or "",
+        abstract=_openalex_abstract(work.get("abstract_inverted_index")),
+        authors=[
+            (a.get("author") or {}).get("display_name", "")
+            for a in (work.get("authorships") or [])
+            if (a.get("author") or {}).get("display_name")
+        ],
+        source="openalex",
+        url=f"https://arxiv.org/abs/{arxiv_id}" if arxiv_id else (work.get("doi") or work.get("id", "")),
+        published_date=work.get("publication_date") or str(work.get("publication_year") or ""),
+        citations=work.get("cited_by_count") or 0,
+        venue=((work.get("primary_location") or {}).get("source") or {}).get("display_name", "") or "",
+        year=str(work.get("publication_year") or ""),
+        arxiv_id=arxiv_id,
+        pdf_url=oa.get("pdf_url") or "",
+    )
+
+
+def fetch_openalex(query: str, max_results: int = 5, title_only: bool = True) -> list[dict]:
+    """Most-cited works whose TITLE matches *query* (or full-text match when
+    title_only=False). Title search keeps "lora" from returning LLaMA just
+    because LLaMA's text mentions LoRA. Returns [] on any failure."""
+    params = {
+        "sort": "cited_by_count:desc",
+        "per_page": max(10, max_results),
+        "select": "id,display_name,title,doi,ids,publication_year,publication_date,cited_by_count,"
+                  "authorships,abstract_inverted_index,best_oa_location,primary_location",
+    }
+    if title_only:
+        params["filter"] = f"title.search:{query}"
+    else:
+        params["search"] = query
+    if cfg.OPENALEX_EMAIL:
+        params["mailto"] = cfg.OPENALEX_EMAIL
+    try:
+        with httpx.Client(timeout=20) as client:
+            r = client.get(_OPENALEX_URL, params=params)
+            r.raise_for_status()
+            works = r.json().get("results", [])
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("OpenAlex search failed for '%s': %s", query, exc)
+        return []
+    docs = [_openalex_doc(w) for w in works]
+    # Need an abstract for extraction; keep order (already citation-sorted).
+    return [d for d in docs if d["title"] and d["abstract"]][: max(10, max_results)]
+
+
 def fetch_by_arxiv_ids(paper_ids: list[str]) -> list[dict]:
     """Fetch specific papers by their arXiv IDs with built-in rate-limit handling."""
     logger.info("Fetching %d curated papers by arXiv ID", len(paper_ids))
@@ -317,6 +389,11 @@ def fetch_by_title(title: str, max_results: int = 5) -> list[dict]:
         ))
 
     results = _pick_title_matches(query, results, max_results)
+    if results:
+        return results
+
+    # OpenAlex title search (has citation counts, unlike arXiv).
+    results = _pick_title_matches(query, fetch_openalex(query, max_results), max_results)
     if results:
         return results
 
@@ -553,9 +630,13 @@ def fetch_foundational(topic: str, max_results: int = 10) -> list[dict]:
             results = fetch_by_arxiv_ids(FOUNDATIONAL_PAPERS[key])
             break
 
-    # 3. Citation-ranked topic search.
+    # 3. Citation-ranked topic search: Semantic Scholar, then OpenAlex (title
+    #    match, most cited first), which usually puts the paper that
+    #    introduced a concept ("lora" -> Hu et al. 2021) on top.
     if not results:
         results = fetch_by_citations(topic_clean, max_results)
+    if not results:
+        results = fetch_openalex(topic_clean, max_results)[:max_results]
 
     if results:
         _cache[cache_key] = results

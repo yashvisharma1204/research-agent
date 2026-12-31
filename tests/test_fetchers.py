@@ -103,6 +103,7 @@ def test_title_like_query_never_falls_back_to_keyword_search(monkeypatch):
     fetchers._cache.clear()
     monkeypatch.setattr(fetchers, "fetch_by_title", lambda t, max_results=5: [])
     monkeypatch.setattr(fetchers, "fetch_by_citations", lambda t, max_results=10: [])
+    monkeypatch.setattr(fetchers, "fetch_openalex", lambda *a, **k: [])
     monkeypatch.setattr(fetchers, "fetch_arxiv",
                         lambda q, max_results=5: [{"id": "x", "title": "Quit When You Can"}])
     assert fetchers.fetch_foundational("attention is all you need", max_results=1) == []
@@ -114,3 +115,18 @@ def test_arxiv_id_query_fetches_that_paper(monkeypatch):
     monkeypatch.setattr(fetchers, "fetch_by_arxiv_ids",
                         lambda ids: [{"id": ids[0], "title": "Attention Is All You Need"}])
     assert fetchers.fetch_foundational("1706.03762", max_results=1)[0]["id"] == "1706.03762"
+
+
+def test_openalex_doc_parsing():
+    work = {
+        "id": "https://openalex.org/W3168867926",
+        "display_name": "LoRA: Low-Rank Adaptation of Large Language Models",
+        "ids": {"doi": "https://doi.org/10.48550/arxiv.2106.09685"},
+        "publication_year": 2021, "publication_date": "2021-06-17", "cited_by_count": 44777,
+        "authorships": [{"author": {"display_name": "Edward J. Hu"}}],
+        "abstract_inverted_index": {"We": [0], "propose": [1], "LoRA.": [2]},
+    }
+    d = fetchers._openalex_doc(work)
+    assert d["arxiv_id"] == "2106.09685" and d["citations"] == 44777
+    assert d["abstract"] == "We propose LoRA." and d["authors"] == ["Edward J. Hu"]
+    assert d["url"] == "https://arxiv.org/abs/2106.09685"

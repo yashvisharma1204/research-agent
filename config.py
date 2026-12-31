@@ -19,6 +19,9 @@ class Config:
 
     # Semantic Scholar. Optional API key raises the shared rate limit.
     SEMANTIC_SCHOLAR_API_KEY: str = os.getenv("SEMANTIC_SCHOLAR_API_KEY", "")
+    # OpenAlex (free, no key): citation-ranked fallback when Semantic Scholar
+    # rate-limits. An email puts requests in OpenAlex's faster "polite pool".
+    OPENALEX_EMAIL: str = os.getenv("OPENALEX_EMAIL", "")
     SEMANTIC_SCHOLAR_MAX_RETRIES: int = int(os.getenv("SEMANTIC_SCHOLAR_MAX_RETRIES", "3"))
 
     # Neo4j
