@@ -22,16 +22,18 @@
 
 The **Self-Evolving Research Agent (Research Workbench)** is a production-grade, continuous-learning hybrid Retrieval-Augmented Generation (RAG) platform. Traditional vector-only RAG pipelines suffer from context dilution, a lack of deterministic lineage, and an inability to perform multi-hop reasoning over connected domain concepts.
 
-This platform bridges dense semantic vector retrieval with deterministic property graph topologies. It operates as an autonomous backend that ingests unstructured scientific literature (via arXiv, Semantic Scholar, RSS feeds, or raw payloads), parses semantic relationships into subject-predicate-object knowledge triples, builds an interconnected **Neo4j Knowledge Graph**, indexes dense embeddings directly in **Neo4j's native vector index** (computed locally via **ONNX Runtime**), and coordinates synthesis through **Google Gemini 2.5 Flash**.
+This platform bridges dense semantic vector retrieval with deterministic property graph topologies. It operates as an autonomous backend that ingests unstructured scientific literature (via arXiv, Semantic Scholar, OpenAlex, RSS feeds, PDFs, or raw payloads), reads the full paper text, not just the abstract, parses semantic relationships into subject-predicate-object knowledge triples, builds an interconnected **Neo4j Knowledge Graph**, indexes dense embeddings directly in **Neo4j's native vector index** (computed locally via **ONNX Runtime**), and coordinates synthesis through **Google Gemini 2.5 Flash**.
 
 ---
 
 ## Table of Contents
 - [Theoretical Foundations](#theoretical-foundations--system-philosophy)
 - [System Architecture](#system-architecture--micro-layers)
+- [Retrieval & Seed Selection](#retrieval--seed-selection)
 - [Knowledge Graph Ontology](#knowledge-graph-schema--ontology)
 - [API Reference](#api-reference-specification)
 - [Environment & Setup](#environment-configuration--setup)
+- [Deploying on a Small Instance](#deploying-on-a-small-instance-render-free-tier)
 
 
 ## Theoretical Foundations & System Philosophy
@@ -120,7 +122,9 @@ Acts as the asynchronous API gateway and state machine controller.
 
 ### 2. Ingestion & Extraction Engine
 Executes natural language processing to extract structural graph data from raw documents.
-* **Fetchers:** Interacts with external REST/XML endpoints (arXiv API, PubMed, RSS feeds) via client session pooling.
+* **Fetchers:** Resolves an ingest query in this order: arXiv ID → exact/close title match (Semantic Scholar, then OpenAlex, then arXiv) → curated reading list for known topics → citation-ranked topic search (Semantic Scholar, then OpenAlex) → arXiv keyword search (short topic queries only). Title matching ignores case and punctuation and only accepts close matches, so a near-miss is never ingested in place of the paper asked for. A query with no close match returns nothing instead of a random keyword hit.
+* **Full-Text Enrichment:** After the abstract is stored and the request returns, a background task downloads the paper's PDF (arXiv or open-access link), keeps the body from *Introduction* to *References*, and runs extraction over it in a few windows. The body is also chunked for vector search. Progress is recorded on the paper as `fulltext_status`.
+* **Reliability:** Gemini and Semantic Scholar calls retry transient errors (429 / 5xx) with exponential backoff. If extraction still fails, the paper and its chunks are saved anyway and the ingest response lists it under `failed` so it can be re-ingested later.
 * **Entity Identification & Disambiguation:** Parses extracted entities into unified canonical forms, preventing duplicate nodes for terms like *"LLMs"*, *"Large Language Models"*, and *"large language model"*.
 * **Confidence Scoring:** Triples undergo threshold filtering. Extracted relationships with confidence scores below a configurable limit ($c < \tau$) are dropped prior to database insertion.
 
@@ -136,6 +140,26 @@ Executes natural language processing to extract structural graph data from raw d
 * **Structured Retrieval Context:** Merges vector search results with structural graph neighborhood sub-graphs into a unified prompt context.
 * **Lazy Evaluation Summarizer:** Generates standardized 3-bullet point scientific summaries bound by strict system instruction schemas.
 * **Self-Correction Audit:** A second Gemini pass audits the generated answer against the retrieved context for hallucinations and returns a faithfulness verdict.
+
+---
+
+## Retrieval & Seed Selection
+
+Every graph answer starts from one or two *seed* nodes, and the traversal fans out from them. Choosing the right seed matters more than anything downstream, so `/query` picks it in stages:
+
+1. **Exact lookup first.** If the question is a paper title or an arXiv ID, or an entity extracted from it matches a node name exactly (case-insensitive, including a parenthesised abbreviation such as `Low-Rank Adaptation (LoRA)`), that node is the seed. Vector search is not used for seeding in this case.
+2. **Loose matching otherwise.** Substring matches plus names found through the `entity_name_embedding` index.
+3. **Seed ranking.** Candidates are scored and the top `SEED_TOP_N` (default 2) are traversed:
+
+   ```
+   score = 5.0·exact + 3.0·origin + 2.0·citations + 1.0·mentions + 0.5·earliest
+   ```
+
+   `exact` and `origin` are 0/1. Citations and mentions are log-scaled to 0–1 across the candidates, and `earliest` gives the oldest candidate the full weight. All weights are configurable (`SEED_W_*`).
+4. **Concept → origin paper.** Ingestion records `(:Paper)-[:INTRODUCES]->(:Entity)` for concepts a paper proposes. A concept with a known origin is folded into that paper as one candidate, so asking about a method prefers the paper that introduced it over papers that merely use it.
+5. **Disambiguation.** When no exact match exists and the two best papers score within `DISAMBIGUATION_MARGIN`, `/query` returns `needs_disambiguation` with a candidate list (title, year, citations) instead of guessing. The UI shows it as a *"Did you mean…?"* picker, and the choice is re-sent as `center`.
+
+Citation stubs (title-only papers from reference lists) are only used as seeds when named exactly.
 
 ---
 
@@ -186,6 +210,9 @@ Nodes represent core concepts, artifacts, authors, and methodologies.
 | `summary` | `STRING` | None | Cached 3-bullet markdown summary generated by Gemini. |
 | `citations` / `venue` / `year` / `url` | mixed | None | Paper metadata promoted onto first-class `:Paper` nodes. |
 | `authors` | `LIST<STRING>` | None | Author names stored as a lightweight property on `:Paper` nodes (default). Not embedded as entities unless `EXTRACT_AUTHORS=true`. |
+| `arxiv_id` | `STRING` | None | Bare arXiv id (e.g. `2106.09685`) on `:Paper` nodes; used for exact lookup and PDF download. |
+| `stub` | `BOOLEAN` | None | `true` for title-only papers created from another paper's reference list; cleared when the paper itself is ingested. Stubs are hidden from the graph view and `/stats` paper count by default. |
+| `fulltext_status` | `STRING` | None | Full-text enrichment state: `pending`, `done`, `partial`, `failed`, or `unavailable` (no PDF). |
 
 ### Reified Result Nodes (`:Result`)
 
@@ -216,7 +243,9 @@ Extracted semantic triples use a single generic `:RELATION` edge (predicate stor
 | `:FROM_DOC` | `(:Chunk)-[:FROM_DOC]->(:Entity)` | Links a passage chunk to its source document node. |
 | `:ACHIEVES` / `:ON` / `:MEASURED_BY` | `(:Model)`→`(:Result)`→`(:Dataset)` / `(:Metric)` | Reified benchmark result subgraph. |
 | `:AUTHORED` | `(:Author)-[:AUTHORED]->(:Paper)` | Authorship for the literature network. **Only written when `EXTRACT_AUTHORS=true`**; by default authors live as the `:Paper.authors` property instead. |
-| `:CITES` | `(:Paper)-[:CITES]->(:Paper)` | Citation edges (cited papers created as lightweight stubs). |
+| `:CITES` | `(:Paper)-[:CITES]->(:Paper)` | Citation edges (cited papers created as lightweight stubs with `stub: true`). |
+| `:INTRODUCES` | `(:Paper)-[:INTRODUCES]->(:Entity)` | The paper that introduced a concept or method. Drives concept → origin-paper seed ranking. |
+| `:MENTIONS` | `(:Paper)-[:MENTIONS]->(:Entity)` | Structural anchor from a paper to the entities extracted from its text (not traversed for answers). |
 
 ### Cypher Schema Definitions
 ```cypher
@@ -280,6 +309,13 @@ OPTIONS {indexConfig: {`vector.dimensions`: 384, `vector.similarity_function`: '
          └───────────────────────┬───────────────────────┘
                                  │
                                  ▼
+             [Response returned]  ──►  [Background: full-text enrichment]
+                                          - Download PDF (arXiv / open access)
+                                          - Keep Introduction → References
+                                          - Extract per window, chunk the body
+                                          - Set fulltext_status
+                                 │
+                                 ▼
                     [Ready for Context Retrieval]
                                  │
                                  ▼
@@ -303,6 +339,8 @@ An ingestion job is initialized via API payload or worker trigger:
 1. **Fetch & Normalize:** Raw text, metadata, and DOIs are retrieved.
 2. **Text Chunking & Embedding:** The payload is processed using standard sliding-window tokenization and converted into dense vectors via ONNX runtime bindings.
 3. **Extraction:** The text block is analyzed to generate candidate $(s, p, o)$ triples along with confidence metrics $c$.
+4. **Origin Marking:** Concepts the paper itself proposes get a `(:Paper)-[:INTRODUCES]->(:Entity)` edge.
+5. **Full-Text Enrichment (background):** The PDF body is extracted in windows and chunked, as described above.
 
 ### 2. Graph Merge Strategy (Idempotent Cypher Mutations)
 
@@ -333,13 +371,15 @@ All endpoints are served via FastAPI with automatic OpenAPI documentation availa
 | Method | Endpoint | Query / Body Params | Response Type | Description |
 | --- | --- | --- | --- | --- |
 | **GET** | `/health` | None | `JSON` | Liveness probe. Returns `{ "status": "ok" }`. |
-| **GET** | `/stats` | None | `JSON` | Aggregate graph metrics: entity, relation, paper, vector, author, result, and contribution counts. |
-| **POST** | `/query` | `{ "question": "string", "include_context": false }` | `JSON` | Hybrid graph-vector retrieval, then synthesized answer from Gemini with a faithfulness audit. |
-| **POST** | `/ingest/arxiv` | `{ "arxiv_query": "string", "max_results": 5 }` | `JSON` | Fetches, parses, vectorizes, and merges arXiv literature into the graph. Requires ingestion password (HTTP Basic). |
+| **GET** | `/stats` | None | `JSON` | Aggregate graph metrics. `papers` counts fully ingested papers only; `cited_stubs` counts papers known only from reference lists. |
+| **POST** | `/query` | `{ "question": "string", "include_context": false, "center": null }` | `JSON` | Hybrid graph-vector retrieval, then synthesized answer from Gemini with a faithfulness audit. Returns `needs_disambiguation` + `candidates` instead of an answer when the question is ambiguous; re-send with `center` set to the chosen node. Anyone can query; `context` is admin-only. |
+| **POST** | `/ingest/arxiv` | `{ "arxiv_query": "string", "max_results": 5 }` | `JSON` | Resolves the query to papers (title, arXiv ID, or topic), merges them into the graph, and queues full-text enrichment. Response includes `failed` (stored but extraction failed) and `fulltext_queued`. Requires ingestion password (HTTP Basic). |
+| **POST** | `/ingest/pdf` | multipart: `file`, optional `title`, `published_date` | `JSON` | Ingests an uploaded PDF (25 MB max). Requires ingestion password. |
+| **POST** | `/admin/backfill-origins` | None | `JSON` | One-off migration for data ingested before these features: derives `INTRODUCES` edges, fills `arxiv_id`, and marks citation stubs. Idempotent. Requires ingestion password. |
 | **POST** | `/ingest/text` | `{ "title": "string", "text": "string", "doc_id": "", "published_date": "Unknown" }` | `JSON` | Manual ingestion of raw text / notes. Requires ingestion password (HTTP Basic). |
-| **GET** | `/graph` | `?limit=120` | `JSON` | Serialized `{ nodes, links }` dataset for D3.js force-directed rendering. |
+| **GET** | `/graph` | `?limit=120&include_stubs=false` | `JSON` | Serialized `{ nodes, links }` dataset for D3.js force-directed rendering. Citation stubs are excluded unless `include_stubs=true` (the UI's *Show cited papers* toggle). |
 | **GET** | `/api/paper/summary/{paper_title}` | Path Parameter: `paper_title` | `JSON` | Read-through cache lookup for a paper summary; lazily invokes Gemini on cache miss and writes it back to the node. |
-| **GET** | `/api/ingestion/history` | None | `JSON` | Recent ingested documents (title, type, text length, published date), newest first, limited to 20. |
+| **GET** | `/api/ingestion/history` | None | `JSON` | Recent ingested documents (title, type, text length, published date, full-text status), newest first, limited to 20. |
 
 ### API Payload Schema Examples
 
@@ -366,7 +406,12 @@ All endpoints are served via FastAPI with automatic OpenAPI documentation availa
   "model": "gemini-2.5-flash",
   "is_faithful": true,
   "critique_notes": "None",
-  "context": null
+  "context": null,
+  "seeds": [
+    {"name": "DistilBERT, a distilled version of BERT", "type": "Paper", "year": 2019, "citations": 6000, "score": 9.4}
+  ],
+  "needs_disambiguation": false,
+  "candidates": []
 }
 
 ```
@@ -389,6 +434,8 @@ Structured using CSS Grid (`.workbench-grid`) to isolate visualization component
 
 * **Hushed Color Palette:** High-contrast neutral tones (`#F8F9FA`, `#1E293B`) reduce visual fatigue during graph analysis.
 * **Responsive Layout:** Adjusts component density based on view size while maintaining visual hierarchy.
+* **Chat:** Each answer shows the node it was centred on, with a *show in graph* link. Ambiguous questions get a *"Did you mean…?"* picker (title, year, citations).
+* **Graph Controls:** *Show cited papers* toggles citation stubs (hidden by default). The History tab shows each paper's full-text status.
 
 ### 2. D3.js Force Simulation Dynamics
 
@@ -461,6 +508,34 @@ EXTRACT_AUTHORS=false
 GRAPH_HOP_LIMIT=2
 VECTOR_TOP_K=5
 GRAPH_TRIPLE_LIMIT=40
+SEED_RESOLUTION_THRESHOLD=0.55
+SEED_RESOLUTION_TOP_K=3
+
+# Seed ranking weights and disambiguation (optional)
+SEED_TOP_N=2
+SEED_W_EXACT=5.0
+SEED_W_ORIGIN=3.0
+SEED_W_CITATIONS=2.0
+SEED_W_MENTIONS=1.0
+SEED_W_EARLIEST=0.5
+DISAMBIGUATION_MARGIN=0.75
+DISAMBIGUATION_MAX=5
+
+# Full-text enrichment (optional). Each window is one Gemini call.
+FULLTEXT_ENABLED=true
+FULLTEXT_MAX_WINDOWS=4
+FULLTEXT_WINDOW_CHARS=12000
+FULLTEXT_MAX_CHARS=120000
+
+# External APIs (optional)
+GEMINI_MAX_RETRIES=4
+GEMINI_RETRY_BASE_SECONDS=2
+SEMANTIC_SCHOLAR_API_KEY=        # free key; the keyless pool rate-limits often
+SEMANTIC_SCHOLAR_MAX_RETRIES=3
+OPENALEX_EMAIL=                  # puts OpenAlex requests in the faster "polite pool"
+
+# Embedding batch size (lower = less memory)
+EMBED_BATCH_SIZE=8
 
 ```
 
@@ -470,30 +545,44 @@ GRAPH_TRIPLE_LIMIT=40
 
 ### Local Installation & Execution
 
+Requires **Python 3.11–3.13**. Python 3.14 is not supported yet (`numpy` fails to build).
+
 ```bash
-# 1. Clone Repository
-git clone [https://github.com/your-org/self-evolving-research-agent.git](https://github.com/your-org/self-evolving-research-agent.git)
-cd self-evolving-research-agent
+# 1. Clone repository
+git clone https://github.com/yashvisharma1204/research-agent.git
+cd research-agent
 
-# 2. Setup Virtual Environment
-python3 -m venv venv
-source venv/bin/activate
+# 2. Virtual environment
+python3.11 -m venv .venv
+source .venv/bin/activate
 
-# 3. Install Dependencies
+# 3. Install dependencies
 pip install --upgrade pip
 pip install -r requirements.txt
 
-# 4. Start Neo4j Database Instance via Docker
-docker run -d \
-  --name research-agent-neo4j \
-  -p 7474:7474 -p 7687:7687 \
-  -e NEO4J_AUTH=neo4j/YourSecurePassword \
-  neo4j:5.12-community
+# 4. Start Neo4j (compose file includes APOC), or point NEO4J_URI at Neo4j Aura
+docker compose up -d neo4j
 
-# 5. Launch FastAPI Backend Service
+# 5. Backend (API docs at http://localhost:8000/docs)
 uvicorn api.main:app --host 0.0.0.0 --port 8000 --reload
 
+# 6. Frontend, in a second terminal (open http://localhost:3000 and set the API URL to http://localhost:8000)
+cd frontend && python3 -m http.server 3000
+
+# Tests
+python -m pytest -q
 ```
+
+If you are upgrading an existing graph, run `POST /admin/backfill-origins` once after deploying.
+
+## Deploying on a Small Instance (Render Free Tier)
+
+The free tier has 512 MB of RAM, and the embedding model is the largest consumer (~220 MB once loaded). The embedder is tuned to stay under the limit: it encodes in batches of `EMBED_BATCH_SIZE`, runs onnxruntime with its memory arena disabled on one thread, and loads only the `tokenizers` library rather than `transformers`. Locally this keeps peak memory around 400 MB.
+
+* **Start command:** run a single worker (`uvicorn api.main:app --host 0.0.0.0 --port $PORT`). Each extra worker loads its own copy of the model.
+* **Environment:** set `MALLOC_ARENA_MAX=2` to stop glibc from holding freed memory across threads.
+* **Sleep:** free instances sleep after ~15 minutes idle. Full-text enrichment runs in the background for a minute or two per paper, so keep the service awake until the History tab shows `full text: done`.
+* **Neo4j Aura Free** pauses after ~3 days without queries; resume it from the Aura console.
 
 ---
 <div align="center">
