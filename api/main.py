@@ -10,6 +10,8 @@ FastAPI application exposing:
   GET  /graph                  — D3/Vis.js visualiser endpoint
   GET  /api/ingestion/history  — recent ingestion history
   GET  /api/paper/summary/{paper_title} — real AI summary generator
+  GET  /api/chats              — logged conversations (admin, MongoDB)
+  GET  /api/chats/{id}         — one conversation's messages (admin)
 """
 from __future__ import annotations
 
@@ -35,9 +37,12 @@ from ingestion import fulltext
 from rag.retriever import Retriever
 from rag.synthesiser import Synthesiser
 from utils.gemini import get_client, generate_content as _gen
+from utils import chat_store
 import os
 import re
 import secrets
+import time
+import uuid
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 
 logging.basicConfig(level=logging.INFO)
@@ -104,8 +109,10 @@ async def lifespan(app: FastAPI):
     # Capture the running loop so the (sync) ingestion path can broadcast live
     # graph deltas to WebSocket clients via hub.publish_threadsafe().
     hub.bind_loop(asyncio.get_running_loop())
-    logger.info("Research agent ready")
+    logger.info("Research agent ready (chat log: %s)",
+                "MongoDB" if chat_store.enabled() else "off")
     yield
+    chat_store.close()
     driver.close()
     # Clear the cached driver so a subsequent startup (e.g. --reload) creates a
     # fresh, open driver instead of returning this now-closed instance.
@@ -143,6 +150,8 @@ class QueryRequest(BaseModel):
     include_context: bool = False
     # Node name chosen from a "Did you mean...?" list; skips seed guessing.
     center: str | None = None
+    # Groups exchanges in the chat log. Omit to start a new conversation.
+    conversation_id: str | None = None
 
 
 class QueryResponse(BaseModel):
@@ -163,6 +172,8 @@ class QueryResponse(BaseModel):
     candidates: list[dict] = []
     # Numbered sources for the [n] markers in `answer`: {n, title, url}.
     sources: list[dict] = []
+    # Conversation this exchange was logged under (send it back to continue).
+    conversation_id: str = ""
 
 class IngestURLRequest(BaseModel):
     arxiv_query: str
@@ -415,21 +426,44 @@ def _source_links(titles: list[str], answer: str = "") -> list[dict]:
     return [{"n": i, "title": t, "url": urls.get(t, "")} for i, t in enumerate(titles, 1) if t]
 
 
+_CONV_ID_RE = re.compile(r"[A-Za-z0-9_-]{8,64}")
+
+
 @app.post("/query", response_model=QueryResponse, dependencies=[Depends(verify_ingestion_password)])
-async def query(req: QueryRequest, role: str = Depends(get_role)):
+async def query(req: QueryRequest, background_tasks: BackgroundTasks,
+                role: str = Depends(get_role)):
     # Chat is admin-only: every question costs several Gemini calls.
     if not retriever or not synthesiser:
         raise HTTPException(503, "Agent not initialised")
 
+    started = time.monotonic()
+    # Client-supplied ids are kept only if they look like ours (hex/uuid-ish).
+    supplied = (req.conversation_id or "").strip()
+    conversation_id = supplied if _CONV_ID_RE.fullmatch(supplied) else uuid.uuid4().hex
+
+    def log_exchange(resp: QueryResponse) -> None:
+        # Written after the response is sent, so the chat log never slows or
+        # breaks the answer.
+        if chat_store.enabled():
+            record = chat_store.build_record(
+                conversation_id, req.question, req.center,
+                resp.model_dump(exclude={"context"}),
+                int((time.monotonic() - started) * 1000),
+            )
+            background_tasks.add_task(chat_store.save, record)
+
     context = retriever.retrieve(req.question, center=req.center)
 
     if context.needs_disambiguation:
-        return QueryResponse(
+        response = QueryResponse(
             question=req.question, answer="", entity_seeds=[],
             graph_triple_count=0, vector_result_count=0, route=context.route,
             model="", is_faithful=True, critique_notes="",
             needs_disambiguation=True, candidates=list(context.candidates),
+            conversation_id=conversation_id,
         )
+        log_exchange(response)
+        return response
 
     answer_obj = synthesiser.answer(req.question, context)
 
@@ -445,7 +479,9 @@ async def query(req: QueryRequest, role: str = Depends(get_role)):
         critique_notes=answer_obj.critique_notes,   # <--- Map it here
         seeds=list(context.seeds),
         sources=_source_links(answer_obj.sources, answer_obj.answer),
+        conversation_id=conversation_id,
     )
+    log_exchange(response)
 
     # Raw retrieval context (graph triples / vector chunks) is admin-only;
     # guests still get the full answer, just without the underlying evidence.
@@ -462,6 +498,33 @@ async def query(req: QueryRequest, role: str = Depends(get_role)):
         }
 
     return response
+
+@app.get("/api/chats", dependencies=[Depends(verify_ingestion_password)])
+def list_chats(limit: int = 20, skip: int = 0):
+    """Logged conversations, most recently active first (admin-only)."""
+    if not chat_store.enabled():
+        return {"enabled": False, "conversations": []}
+    try:
+        return {"enabled": True, "conversations": chat_store.list_conversations(limit, skip)}
+    except Exception as exc:  # noqa: BLE001
+        logger.error("Chat log read failed: %s", exc)
+        raise HTTPException(503, "Chat log unavailable")
+
+
+@app.get("/api/chats/{conversation_id}", dependencies=[Depends(verify_ingestion_password)])
+def get_chat(conversation_id: str):
+    """Every exchange in one conversation, oldest first (admin-only)."""
+    if not chat_store.enabled():
+        raise HTTPException(404, "Chat log is not configured")
+    try:
+        messages = chat_store.get_conversation(conversation_id)
+    except Exception as exc:  # noqa: BLE001
+        logger.error("Chat log read failed: %s", exc)
+        raise HTTPException(503, "Chat log unavailable")
+    if not messages:
+        raise HTTPException(404, "Conversation not found")
+    return {"conversation_id": conversation_id, "messages": messages}
+
 
 @app.post("/admin/backfill-origins", dependencies=[Depends(verify_ingestion_password)])
 async def backfill_origins():

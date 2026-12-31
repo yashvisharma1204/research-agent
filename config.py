@@ -29,6 +29,15 @@ class Config:
     NEO4J_USERNAME: str = os.getenv("NEO4J_USERNAME", "neo4j")
     NEO4J_PASSWORD: str = os.getenv("NEO4J_PASSWORD", "password")
 
+    # MongoDB Atlas: permanent chat message log. Leave MONGODB_URI empty to
+    # disable logging; the app then works exactly as before.
+    MONGODB_URI: str = os.getenv("MONGODB_URI", "")
+    # Only used when the URI itself carries no credentials.
+    MONGODB_USERNAME: str = os.getenv("MONGODB_USERNAME", "")
+    MONGODB_PASSWORD: str = os.getenv("MONGODB_PASSWORD", "")
+    MONGODB_DB: str = os.getenv("MONGODB_DB", "research_agent")
+    MONGODB_MESSAGES_COLLECTION: str = os.getenv("MONGODB_MESSAGES_COLLECTION", "messages")
+
     # Ingestion
     RESEARCH_TOPICS: list[str] = [
         t.strip()
