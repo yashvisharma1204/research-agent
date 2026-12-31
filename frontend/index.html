@@ -271,6 +271,24 @@ label {
 .route-cypher { background: #fef3c7; color: #92400e; border: 1px solid #fde68a; }
 .route-vector { background: #dcfce7; color: #166534; border: 1px solid #bbf7d0; }
 
+.ans-p { margin: 0 0 8px; line-height: 1.55; }
+.ans-p:last-child { margin-bottom: 0; }
+.ans-h { font-weight: 600; font-size: 12.5px; margin: 10px 0 4px; }
+.ans-list { margin: 2px 0 8px 18px; padding: 0; line-height: 1.5; }
+.ans-list li { margin: 2px 0; }
+sup.cite {
+  font-size: 9px; font-weight: 600; color: var(--accent);
+  margin-left: 1px; padding: 0 2px; border-radius: 3px;
+}
+.ans-sources { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--border); font-size: 11px; }
+.ans-sources-h { font-weight: 600; opacity: 0.7; margin-bottom: 4px; }
+.ans-sources ol { list-style: none; margin: 0; padding: 0; }
+.ans-sources li { display: flex; gap: 6px; margin: 2px 0; }
+.ans-sources a { color: inherit; }
+.src-n { color: var(--accent); font-weight: 600; min-width: 10px; }
+.locked { opacity: 0.55; pointer-events: none; }
+.lock-note { font-size: 11px; opacity: 0.75; margin: 4px 0 6px; }
+.lock-note button { background: none; border: none; color: var(--accent); cursor: pointer; padding: 0; font: inherit; text-decoration: underline; }
 .didyoumean { margin-top: 6px; display: flex; flex-direction: column; gap: 6px; }
 .dym-item {
   text-align: left; cursor: pointer; padding: 8px 10px; border-radius: 6px;
@@ -802,7 +820,8 @@ label {
 
         <!-- Ingest -->
         <div id="tab-ingest" class="tab-content" style="display:none;">
-          <div class="form-group">
+          <div class="lock-note" id="ingestLockNote" style="display:none;">Ingestion is for admins. <button onclick="openLogin()">Sign in</button></div>
+          <div class="form-group" id="ingestFormGroup">
             <div class="sub-tabs">
               <button class="sub-tab-btn active" id="subTabArxiv" onclick="switchIngestMode('arxiv')">arXiv</button>
               <button class="sub-tab-btn" id="subTabText" onclick="switchIngestMode('text')">Raw Text</button>
@@ -855,6 +874,7 @@ label {
           <div class="msg-bubble">Select a node to inspect, or ask a question below.</div>
         </div>
       </div>
+      <div class="lock-note" id="chatLockNote" style="display:none;padding:0 12px;">Chat is for admins. <button onclick="openLogin()">Sign in</button></div>
       <div class="chat-input-area">
         <textarea id="queryInput" rows="2" placeholder="Ask a question… (Enter to send)" style="resize:none;"
           onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();sendQuery();}"></textarea>
@@ -1021,16 +1041,38 @@ function mdLite(src){
   t = t.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
   t = t.replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>');
   t = t.replace(/`([^`]+)`/g, '<code>$1</code>');
-  // Bullet lines -> <li>, grouped into a single <ul>.
+  // Citation markers [1] / [1, 3] -> small superscript numbers.
+  t = t.replace(/\[(\d+(?:\s*,\s*\d+)*)\]/g, (_, nums) =>
+    nums.split(/\s*,\s*/).map(n => `<sup class="cite">${n}</sup>`).join(''));
   const lines = t.split(/\r?\n/);
-  let html = '', inList = false;
+  let html = '', list = null;
+  const close = () => { if (list) { html += `</${list}>`; list = null; } };
   for (const line of lines){
-    const m = line.match(/^\s*[-*]\s+(.*)$/);
-    if (m){ if(!inList){ html+='<ul style="margin:4px 0 4px 18px;padding:0;">'; inList=true; } html+=`<li>${m[1]}</li>`; }
-    else { if(inList){ html+='</ul>'; inList=false; } if(line.trim()) html+=`<div>${line}</div>`; }
+    if (/^\s*(-{3,}|\*{3,}|_{3,})\s*$/.test(line)) { close(); continue; }   // drop rules
+    const h = line.match(/^\s*#{1,6}\s+(.*)$/);
+    const ul = line.match(/^\s*[-*•]\s+(.*)$/);
+    const ol = line.match(/^\s*\d+[.)]\s+(.*)$/);
+    if (h) { close(); html += `<div class="ans-h">${h[1]}</div>`; }
+    else if (ul || ol) {
+      const kind = ul ? 'ul' : 'ol';
+      if (list !== kind) { close(); html += `<${kind} class="ans-list">`; list = kind; }
+      html += `<li>${(ul || ol)[1]}</li>`;
+    }
+    else { close(); if (line.trim()) html += `<p class="ans-p">${line}</p>`; }
   }
-  if (inList) html+='</ul>';
+  close();
   return html || esc(String(src||''));
+}
+
+// Numbered source list shown under an answer; matches the [n] markers.
+function sourcesHtml(sources){
+  if (!sources || !sources.length) return '';
+  const items = sources.map(s => {
+    const title = esc(s.title);
+    const link = s.url ? `<a href="${esc(s.url)}" target="_blank" rel="noopener">${title}</a>` : title;
+    return `<li><span class="src-n">${s.n}</span>${link}</li>`;
+  }).join('');
+  return `<div class="ans-sources"><div class="ans-sources-h">Sources</div><ol>${items}</ol></div>`;
 }
 const BASE = () => document.getElementById('apiUrl').value.replace(/\/$/,'');
 
@@ -1161,6 +1203,23 @@ function updateRoleUI() {
   const btn = document.getElementById('roleBtn');
   btn.textContent = isAdmin ? 'Admin · Log out' : 'Guest · Sign in';
   btn.classList.toggle('admin', isAdmin);
+
+  // Guests can browse the graph, stats and history, but not chat or ingest.
+  const chatInput = document.getElementById('queryInput');
+  const chatBtn = document.getElementById('btnSendQuery');
+  if (chatInput) {
+    chatInput.disabled = !isAdmin;
+    chatInput.placeholder = isAdmin ? 'Ask a question… (Enter to send)' : 'Sign in as admin to chat';
+  }
+  if (chatBtn) chatBtn.disabled = !isAdmin;
+  const form = document.getElementById('ingestFormGroup');
+  if (form) {
+    form.classList.toggle('locked', !isAdmin);
+    form.querySelectorAll('input, textarea, button').forEach(el => { el.disabled = !isAdmin; });
+  }
+  const show = (id, on) => { const el = document.getElementById(id); if (el) el.style.display = on ? 'block' : 'none'; };
+  show('chatLockNote', !isAdmin);
+  show('ingestLockNote', !isAdmin);
 }
 
 function setRole(admin, pw) {
@@ -1329,6 +1388,7 @@ function ingestText() {
 
 // ── QUERY ──
 async function sendQuery(overrideQ, center) {
+  if (!isAdmin) { openLogin('Sign in as admin to chat.'); return; }
   const input = document.getElementById('queryInput');
   const q = (typeof overrideQ === 'string' ? overrideQ : input.value).trim(); if (!q) return;
   const chatArea = document.getElementById('chatArea'), btn = document.getElementById('btnSendQuery');
@@ -1339,7 +1399,10 @@ async function sendQuery(overrideQ, center) {
       method:'POST',
       headers:{ 'Content-Type':'application/json', ...(authHeader ? { 'Authorization': authHeader } : {}) },
       body:JSON.stringify({question:q,include_context:true,center:center||null})
-    })).json();
+    }).then(async res => {
+      if (res.status === 401) { setRole(false); openLogin('Session expired. Sign in again.'); throw new Error('auth'); }
+      return res.json();
+    }));
 
     if (d.needs_disambiguation) {
       _dymQuestion = q;
@@ -1358,8 +1421,9 @@ async function sendQuery(overrideQ, center) {
     const seedLine = top
       ? `<div class="seed-line">Centred on <b>${esc(top.name)}</b>${top.year ? ' (' + top.year + ')' : ''} &middot; <button onclick="showInGraph(${JSON.stringify(top.name).replace(/"/g,'&quot;')})">show in graph</button></div>`
       : '';
-    chatArea.innerHTML += `<div class="message assistant"><div class="msg-bubble"><span class="route-tag ${cls}">${esc(route.toUpperCase())}</span><div>${mdLite(d.answer||d.response||'No response.')}</div>${seedLine}</div></div>`;
-  } catch {
+    chatArea.innerHTML += `<div class="message assistant"><div class="msg-bubble"><span class="route-tag ${cls}">${esc(route.toUpperCase())}</span><div>${mdLite(d.answer||d.response||'No response.')}</div>${sourcesHtml(d.sources)}${seedLine}</div></div>`;
+  } catch (e) {
+    if (e && e.message === 'auth') return;
     chatArea.innerHTML += `<div class="message assistant"><div class="msg-bubble" style="color:#f87171">Failed to reach RAG service.</div></div>`;
   } finally { btn.disabled = false; chatArea.scrollTop = chatArea.scrollHeight; }
 }

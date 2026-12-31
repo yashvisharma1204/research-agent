@@ -16,15 +16,20 @@ from utils.gemini import get_client, generate_content as _gen
 
 logger = logging.getLogger(__name__)
 
-_SYSTEM_PROMPT = """You are a precise scientific research assistant backed by a live knowledge graph.
+_SYSTEM_PROMPT = """You are a research assistant explaining papers to a student, using a knowledge graph and passages from the papers.
 
-When answering:
-1. Use ONLY the graph triples and document excerpts provided in the context.
-2. Cite every factual claim using the source entities or doc IDs.
-3. If the context does not contain enough information to answer, say so clearly.
-4. When multiple sources confirm a relationship, note the agreement.
-5. Highlight any contradictions found in the context.
-6. Keep answers structured: lead with the direct answer, then supporting evidence."""
+Content rules:
+- Use ONLY the facts, passages and abstracts in the context. Never add outside knowledge.
+- If the context only partly answers the question, answer that part and say in one sentence what is missing. If it cannot answer at all, say so in one sentence.
+- Mention agreement or contradictions between sources only when it matters for the answer.
+
+Writing rules:
+- Start with the answer itself in 1-3 plain sentences. Never open with "Based on the provided context" or similar.
+- Then add detail only if the question needs it: a short paragraph, or a few bullets (one idea each), or a numbered list for steps.
+- Use **bold** for the key term or two. Use at most one level of headings (### Heading), and only for answers longer than about 150 words.
+- Write maths inline in backticks, e.g. `W = W0 + BA`.
+- Cite sources with their number in square brackets right after the claim, e.g. "...reduces trainable parameters 10,000x [1]." Use only the numbers listed under "Sources". Do not cite the knowledge graph facts separately and never write graph syntax such as (A) --[relation]--> (B), node ids, scores or confidence values.
+- No closing summary, no "Sources" section (the app lists sources itself), no horizontal rules."""
 
 
 _AUDIT_SYSTEM_PROMPT = """You are an independent scientific auditor and fact-checker for a Knowledge Graph RAG system.
@@ -38,7 +43,7 @@ You must return a valid JSON object with EXACTLY these three keys:
 {
   "is_faithful": true or false,
   "critique": "A brief explanation of any hallucinations or unsupported claims found (or 'None' if clean)",
-  "corrected_answer": "If is_faithful is false, provide a fully corrected version of the answer removing or fixing ungrounded claims. If true, leave this as an empty string."
+  "corrected_answer": "If is_faithful is false, provide a fully corrected version of the answer removing or fixing ungrounded claims, keeping the same writing style, markdown and [n] citation markers. If true, leave this as an empty string."
 }
 Return ONLY valid JSON. No markdown code blocks, no preamble.
 """
@@ -46,24 +51,48 @@ Return ONLY valid JSON. No markdown code blocks, no preamble.
 
 def _format_triples(triples) -> str:
     if not triples:
-        return "No graph triples found."
+        return "No graph facts found."
     lines = []
     for t in triples:
-        conf_bar = "★" * min(5, round(t.confidence * 5))
-        lines.append(
-            f"  ({t.subject}) --[{t.predicate}]--> ({t.obj})"
-            f"  [conf={t.confidence:.2f} {conf_bar}, seen {t.mention_count}x]"
-        )
+        lines.append(f"- {t.subject} | {t.predicate.replace('_', ' ')} | {t.obj}"
+                     f" (confidence {t.confidence:.2f}, seen {t.mention_count}x)")
     return "\n".join(lines)
 
 
-def _format_vector(results) -> str:
-    if not results:
-        return "No document excerpts found."
-    lines = []
-    for i, r in enumerate(results, 1):
-        lines.append(f"[{i}] (score={r.score:.3f}, id={r.doc_id})\n{r.text[:400]}")
-    return "\n\n".join(lines)
+def _abstract_parts(entry: str) -> tuple[str, str]:
+    """Paper abstracts arrive as "[<name> Abstract]: <text>"."""
+    if entry.startswith("[") and " Abstract]: " in entry:
+        name, text = entry[1:].split(" Abstract]: ", 1)
+        return name, text
+    return "", entry
+
+
+def build_sources(context: RetrievalContext) -> list[str]:
+    """Ordered, de-duplicated source documents (abstracts first, then
+    passages). Their 1-based positions are the [n] citation numbers."""
+    titles: list[str] = []
+    for entry in context.paper_abstracts:
+        name, _ = _abstract_parts(entry)
+        if name and name not in titles:
+            titles.append(name)
+    for r in context.vector_results:
+        if r.doc_id and r.doc_id not in titles:
+            titles.append(r.doc_id)
+    return titles
+
+
+def _format_sources(context: RetrievalContext, sources: list[str]) -> str:
+    if not sources:
+        return "No source documents."
+    num = {t: i for i, t in enumerate(sources, 1)}
+    blocks = [f"[{i}] {t}" for i, t in enumerate(sources, 1)]
+    for entry in context.paper_abstracts:
+        name, text = _abstract_parts(entry)
+        if name in num:
+            blocks.append(f"Abstract of [{num[name]}]:\n{text}")
+    for r in context.vector_results:
+        blocks.append(f"Passage from [{num.get(r.doc_id, '?')}]:\n{r.text[:600]}")
+    return "\n\n".join(blocks)
 
 
 @dataclass
@@ -76,6 +105,8 @@ class Answer:
     model: str = ""
     is_faithful: bool = True
     critique_notes: str = "None"
+    # Source document titles; position i (1-based) is citation marker [i].
+    sources: list[str] = field(default_factory=list)
 
 
 class Synthesiser:
@@ -84,25 +115,18 @@ class Synthesiser:
 
     def answer(self, question: str, context: RetrievalContext) -> Answer:
         try: 
-            prompt = f"""## Knowledge graph triples (multi-hop, ordered by confidence)
+            sources = build_sources(context)
+            prompt = f"""## Knowledge graph facts (subject | relation | object)
 
-            {_format_triples(context.graph_triples)}
+{_format_triples(context.graph_triples)}
 
-            ## Relevant document excerpts (semantic search)
+## Sources (cite these as [n])
 
-            {_format_vector(context.vector_results)}
+{_format_sources(context, sources)}
 
-            ## Source abstracts for entities on the retrieved paths
+## Question
 
-            {chr(10).join(context.paper_abstracts) if context.paper_abstracts else 'No source abstracts found.'}
-
-            ## Seed entities found in your question
-
-            {', '.join(context.entity_names) if context.entity_names else 'none detected'}
-
-            ---
-
-            Question: {question}"""
+{question}"""
 
             # 1. Initial Generation Pass
             response = _gen(self._client, what="answer",
@@ -119,8 +143,8 @@ class Synthesiser:
             # 2. Layer 4 Self-Correction Audit Pass
             audit_prompt = f"""
             Context Provided:
-            - Triples: {_format_triples(context.graph_triples)}
-            - Excerpts: {_format_vector(context.vector_results)}
+            - Graph facts: {_format_triples(context.graph_triples)}
+            - Sources: {_format_sources(context, sources)}
 
             User Question: {question}
 
@@ -160,6 +184,7 @@ class Synthesiser:
                 model=cfg.LLM_MODEL,
                 is_faithful=is_faithful,
                 critique_notes=critique_notes,
+                sources=sources,
             )
 
         except genai_errors.APIError as e:

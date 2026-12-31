@@ -61,3 +61,18 @@ def test_acronym_match():
     assert not _is_acronym_of("GPT-2 M (LoRA)", "lora")
     assert not _is_acronym_of("RoBbase (LoRA)", "lora")
     assert _is_acronym_of("Retrieval-Augmented Generation (RAG)", "rag")
+
+
+def test_source_links_only_cited(monkeypatch):
+    import api.main as m
+
+    class _S:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def run(self, *a, **k):
+            return type("R", (), {"data": lambda self: [{"name": "A", "aid": "2106.09685", "url": ""}]})()
+
+    monkeypatch.setattr(m, "get_driver", lambda: type("D", (), {"session": lambda self: _S()})())
+    out = m._source_links(["A", "B", "C"], "x [1]. y [1, 3].")
+    assert [(s["n"], s["title"]) for s in out] == [(1, "A"), (3, "C")]
+    assert out[0]["url"] == "https://arxiv.org/abs/2106.09685"

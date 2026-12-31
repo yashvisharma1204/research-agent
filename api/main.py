@@ -36,6 +36,7 @@ from rag.retriever import Retriever
 from rag.synthesiser import Synthesiser
 from utils.gemini import get_client, generate_content as _gen
 import os
+import re
 import secrets
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 
@@ -160,6 +161,8 @@ class QueryResponse(BaseModel):
     # When true, no answer was produced: ask the user to pick one of `candidates`.
     needs_disambiguation: bool = False
     candidates: list[dict] = []
+    # Numbered sources for the [n] markers in `answer`: {n, title, url}.
+    sources: list[dict] = []
 
 class IngestURLRequest(BaseModel):
     arxiv_query: str
@@ -388,8 +391,33 @@ async def ws_graph(websocket: WebSocket):
         await hub.disconnect(websocket)
 
 
-@app.post("/query", response_model=QueryResponse)
+def _source_links(titles: list[str], answer: str = "") -> list[dict]:
+    """Sources the answer actually cites ([n] markers), numbered as in the
+    answer, each with its URL (arXiv link preferred)."""
+    cited = {int(n) for group in re.findall(r"\[(\d+(?:\s*,\s*\d+)*)\]", answer or "")
+             for n in re.split(r"\s*,\s*", group)}
+    titles = [t if i in cited else None for i, t in enumerate(titles, 1)]
+    if not any(titles):
+        return []
+    urls: dict[str, str] = {}
+    try:
+        with get_driver().session() as session:
+            for rec in session.run(
+                "MATCH (p:Entity) WHERE p.name IN $names "
+                "RETURN p.name AS name, p.arxiv_id AS aid, p.url AS url",
+                names=[t for t in titles if t],
+            ).data():
+                urls[rec["name"]] = (
+                    f"https://arxiv.org/abs/{rec['aid']}" if rec.get("aid") else (rec.get("url") or "")
+                )
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Source URL lookup failed: %s", exc)
+    return [{"n": i, "title": t, "url": urls.get(t, "")} for i, t in enumerate(titles, 1) if t]
+
+
+@app.post("/query", response_model=QueryResponse, dependencies=[Depends(verify_ingestion_password)])
 async def query(req: QueryRequest, role: str = Depends(get_role)):
+    # Chat is admin-only: every question costs several Gemini calls.
     if not retriever or not synthesiser:
         raise HTTPException(503, "Agent not initialised")
 
@@ -416,6 +444,7 @@ async def query(req: QueryRequest, role: str = Depends(get_role)):
         is_faithful=answer_obj.is_faithful,         # <--- Map it here
         critique_notes=answer_obj.critique_notes,   # <--- Map it here
         seeds=list(context.seeds),
+        sources=_source_links(answer_obj.sources, answer_obj.answer),
     )
 
     # Raw retrieval context (graph triples / vector chunks) is admin-only;
