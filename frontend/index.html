@@ -991,7 +991,7 @@ sup.cite {
 <div id="authModal" class="modal-overlay hidden">
   <div class="modal-box">
     <h3>Sign in</h3>
-    <p class="modal-subtext" id="authSubtext">Admin password unlocks ingestion. Guests can browse the graph and chat.</p>
+    <p class="modal-subtext" id="authSubtext">Admin password unlocks chat and ingestion. Guests can browse the graph.</p>
     <div class="modal-input-group">
       <label for="authPassword">Password</label>
       <input type="password" id="authPassword" placeholder="Enter password" onkeydown="if(event.key==='Enter')login()">
@@ -1244,7 +1244,7 @@ function openLogin(msg) {
   document.getElementById('authPassword').value = '';
   document.getElementById('authError').classList.add('hidden');
   document.getElementById('authSubtext').textContent =
-    msg || 'Admin password unlocks ingestion. Guests can browse the graph and chat.';
+    msg || 'Admin password unlocks chat and ingestion. Guests can browse the graph.';
   document.getElementById('authModal').classList.remove('hidden');
   setTimeout(() => document.getElementById('authPassword').focus(), 100);
 }

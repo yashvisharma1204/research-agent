@@ -1,0 +1,16 @@
+# Netlify deploys the static frontend straight from this repo.
+# The frontend is a single HTML file, so there is no build step.
+
+[build]
+  publish = "frontend"
+  command = ""
+  # Skip the deploy when a push doesn't touch the frontend (backend-only
+  # commits still deploy to Render, but don't use Netlify build minutes).
+  # Exit code 0 = skip, 1 = deploy.
+  ignore = "git diff --quiet $CACHED_COMMIT_REF $COMMIT_REF -- frontend/ netlify.toml"
+
+[[headers]]
+  for = "/*"
+  [headers.values]
+    X-Content-Type-Options = "nosniff"
+    Referrer-Policy = "strict-origin-when-cross-origin"
